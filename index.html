@@ -1980,6 +1980,8 @@ function AddCardView({ cards, setCards, editCard, setEditCard, decks }) {
 
 function ImportView({ cards, setCards, decks }) {
   const [text,  setText]  = useState('');
+  const [deck,  setDeck]  = useState(loadLastDeck());
+  const [moveExisting, setMoveExisting] = useState(false);
   const [msg,   setMsg]   = useState('');
   const [error, setError] = useState('');
 
@@ -1988,20 +1990,40 @@ function ImportView({ cards, setCards, decks }) {
     try {
       const parsed = JSON.parse(text.trim());
       if (!Array.isArray(parsed)) throw new Error('Pitää olla JSON-taulukko');
+      // An item's own "deck" wins; without one it goes to the deck picked above.
+      const resolveDeck = item => item.deck
+        ? (decks.find(d=>d.id===item.deck)||decks.find(d=>d.name.includes(item.deck))||{id:deck}).id
+        : deck;
+      // Re-pasting a list with "move" on relocates cards that already exist with the
+      // same front and back, keeping their progress. Matching both sides keeps an
+      // English card that merely shares a front (e.g. "come") where it is.
+      const pairKey = (f, b) => `${String(f).trim().toLowerCase()}\n${String(b).trim().toLowerCase()}`;
+      const moveTo = new Map();
+      if (moveExisting) parsed.forEach(item => {
+        if (item.front && item.back) moveTo.set(pairKey(item.front, item.back), resolveDeck(item));
+      });
+      const moved = [];
+      const kept = cards.map(c => {
+        const target = moveTo.get(pairKey(c.front, c.back));
+        if (!target || target === (c.deck || 'yleinen')) return c;
+        const m = { ...c, deck: target };
+        moved.push(m);
+        return m;
+      });
       const existing = new Set(cards.map(c => c.front.toLowerCase()));
       const toAdd = parsed
-        .filter(item => item.front && item.back && !existing.has(item.front.toLowerCase()))
-        .map(item => {
-          const deckId = item.deck && decks.find(d=>d.id===item.deck||d.name.includes(item.deck)) ?
-            (decks.find(d=>d.id===item.deck)||decks.find(d=>d.name.includes(item.deck))||{id:'yleinen'}).id : 'yleinen';
-          return newCard(String(item.front).trim(), String(item.back).trim(), item.example||null, deckId);
-        });
-      if (toAdd.length === 0) { setMsg('Ei uusia kortteja tuotavaksi (kaikki jo olemassa).'); return; }
-      const updated = [...cards, ...toAdd];
+        .filter(item => item.front && item.back && !existing.has(String(item.front).trim().toLowerCase()))
+        .map(item => newCard(String(item.front).trim(), String(item.back).trim(), item.example||null, resolveDeck(item)));
+      if (toAdd.length === 0 && moved.length === 0) { setMsg('Ei uusia kortteja tuotavaksi (kaikki jo olemassa).'); return; }
+      const updated = [...kept, ...toAdd];
       setCards(updated); saveCards(updated);
-      toAdd.forEach(c => dbSaveCard(c));
+      [...moved, ...toAdd].forEach(c => dbSaveCard(c));
       setText('');
-      setMsg(`Tuotiin ${toAdd.length} uutta korttia`);
+      const summary = [
+        toAdd.length > 0 && `tuotiin ${toAdd.length} uutta korttia`,
+        moved.length > 0 && `siirrettiin ${moved.length} korttia toiseen pakkaan`,
+      ].filter(Boolean).join(', ');
+      setMsg(summary[0].toUpperCase() + summary.slice(1));
     } catch (e) { setError('Virheellinen JSON: ' + e.message); }
   }
 
@@ -2015,6 +2037,19 @@ function ImportView({ cards, setCards, decks }) {
       <textarea value={text} onChange={e => setText(e.target.value)} rows={10}
         className="w-full bg-gray-800 border border-gray-700 rounded-xl px-4 py-3 text-white focus:outline-none focus:border-amber-500 resize-none font-mono text-sm mb-4"
         placeholder={'[\n  {"front": "hello", "back": "hei"},\n  {"front": "world", "back": "maailma"}\n]'} />
+      <div className="mb-4">
+        <label className="block text-gray-400 text-sm mb-1">Pakka</label>
+        <select value={deck} onChange={e=>{setDeck(e.target.value);saveLastDeck(e.target.value);}}
+          className="w-full bg-gray-800 border border-gray-700 rounded-xl px-4 py-3 text-white focus:outline-none focus:border-amber-500">
+          {decks.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+        <p className="text-gray-500 text-xs mt-1">Kortit, joissa ei ole "deck"-kenttää, menevät tähän pakkaan.</p>
+      </div>
+      <label className="flex items-start gap-2 text-gray-400 text-sm mb-4 cursor-pointer">
+        <input type="checkbox" checked={moveExisting} onChange={e => setMoveExisting(e.target.checked)}
+          className="mt-0.5 accent-amber-500" />
+        <span>Siirrä myös jo olemassa olevat samat kortit (sama etu- ja takapuoli) tähän pakkaan. Edistyminen säilyy.</span>
+      </label>
       <button onClick={handleImport} disabled={!text.trim()}
         className="w-full py-3 bg-amber-500 hover:bg-amber-400 disabled:bg-gray-700 disabled:text-gray-500 text-gray-900 font-bold rounded-xl transition-colors">
         Tuo kortit
