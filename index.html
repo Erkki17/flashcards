@@ -1992,6 +1992,32 @@ function ImportView({ cards, setCards, decks }) {
   const [msg,   setMsg]   = useState('');
   const [error, setError] = useState('');
 
+  // Pasted items are matched to existing cards on front and back together, so an
+  // English card that merely shares a front (e.g. "come") is never touched.
+  const pairKey = (f, b) => `${String(f).trim().toLowerCase()}\n${String(b).trim().toLowerCase()}`;
+
+  // Deletes every card that matches a pasted item — the way to clear out a batch
+  // that was imported once, without clicking through the card list.
+  function handleDelete() {
+    setMsg(''); setError('');
+    try {
+      const parsed = JSON.parse(text.trim());
+      if (!Array.isArray(parsed)) throw new Error('Pitää olla JSON-taulukko');
+      const keys = new Set(parsed
+        .filter(item => item.front && item.back)
+        .map(item => pairKey(item.front, item.back)));
+      const doomed = cards.filter(c => keys.has(pairKey(c.front, c.back)));
+      if (doomed.length === 0) { setMsg('Listan kortteja ei löytynyt sovelluksesta.'); return; }
+      if (!confirm(`Poistetaanko ${doomed.length} korttia pysyvästi? Niiden edistyminen poistuu, eikä poistoa voi perua.`)) return;
+      const ids = new Set(doomed.map(c => c.id));
+      const updated = cards.filter(c => !ids.has(c.id));
+      setCards(updated); saveCards(updated);
+      doomed.forEach(c => dbDeleteCard(c.id));
+      setText('');
+      setMsg(`Poistettiin ${doomed.length} korttia`);
+    } catch (e) { setError('Virheellinen JSON: ' + e.message); }
+  }
+
   function handleImport() {
     setMsg(''); setError('');
     try {
@@ -2002,9 +2028,7 @@ function ImportView({ cards, setCards, decks }) {
         ? (decks.find(d=>d.id===item.deck)||decks.find(d=>d.name.includes(item.deck))||{id:deck}).id
         : deck;
       // Re-pasting a list with "move" on relocates cards that already exist with the
-      // same front and back, keeping their progress. Matching both sides keeps an
-      // English card that merely shares a front (e.g. "come") where it is.
-      const pairKey = (f, b) => `${String(f).trim().toLowerCase()}\n${String(b).trim().toLowerCase()}`;
+      // same front and back, keeping their progress.
       const moveTo = new Map();
       if (moveExisting) parsed.forEach(item => {
         if (item.front && item.back) moveTo.set(pairKey(item.front, item.back), resolveDeck(item));
@@ -2076,7 +2100,11 @@ function ImportView({ cards, setCards, decks }) {
         className="w-full py-3 bg-amber-500 hover:bg-amber-400 disabled:bg-gray-700 disabled:text-gray-500 text-gray-900 font-bold rounded-xl transition-colors">
         Tuo kortit
       </button>
-      {msg   && <div className="mt-4 text-green-400 text-center font-medium">{msg}</div>}
+      <button onClick={handleDelete} disabled={!text.trim()}
+        className="w-full mt-3 py-2.5 border border-red-500/40 text-red-300 hover:bg-red-500/10 disabled:border-gray-700 disabled:text-gray-600 disabled:hover:bg-transparent text-sm font-medium rounded-xl transition-colors">
+        Poista listan kortit sovelluksesta
+      </button>
+      {msg   &&<div className="mt-4 text-green-400 text-center font-medium">{msg}</div>}
       {error && <div className="mt-4 text-red-400 text-center text-sm">{error}</div>}
     </div>
   );
