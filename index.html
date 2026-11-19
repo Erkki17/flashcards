@@ -502,6 +502,13 @@ function gradeAnswer(input, answerField) {
 }
 
 function isDue(card)     { return card.nextReview <= Date.now(); }
+// A starred new card is introduced before the other new cards. The star lives in
+// nextReview (a timestamp far in the past) so it syncs without a schema change;
+// the first review reschedules the card through sm2 and the star goes with it.
+const PRIORITY_TS = 1;
+function isPriority(card)       { return card.repetitions === 0 && card.nextReview <= PRIORITY_TS; }
+function setPriority(card, on)  { return { ...card, nextReview: on ? PRIORITY_TS : Date.now() }; }
+function priorityFirst(list)    { return [...list.filter(isPriority), ...list.filter(c => !isPriority(c))]; }
 function parseBack(text) {
   const sep = text.indexOf(' — ');
   if (sep === -1) return { main: text, hint: null };
@@ -735,7 +742,7 @@ function smartSort(dueCards) {
   }
   g1.sort((a, b) => a.nextReview - b.nextReview);   // most overdue first
   g2.sort((a, b) => a.easeFactor - b.easeFactor);   // hardest first
-  return [...g1, ...g2, ...g3];
+  return [...g1, ...g2, ...priorityFirst(g3)];
 }
 
 // Audio pronunciation
@@ -1226,7 +1233,7 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
     }
     if (isCram) return shuffle(cards.filter(inScope));
     if (studyMode === 'smart') return smartSort(cards.filter(c => isDue(c) && inScope(c)));
-    return cards.filter(c => isDue(c) && inScope(c));
+    return priorityFirst(cards.filter(c => isDue(c) && inScope(c)));
   });
   const [doneIds,      setDoneIds]      = useState(() =>
     savedSession ? new Set(savedSession.doneIds || []) : new Set()
@@ -1304,9 +1311,9 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
     const want = injectCount(queue.length);
     if (want === 0) return { queue, added: 0 };
     const ids = new Set(queue.map(c => c.id));
-    const eligible = cards.filter(c =>
+    const eligible = priorityFirst(cards.filter(c =>
       inScope(c) && !done.has(c.id) && !ids.has(c.id)
-    );
+    ));
     if (eligible.length === 0) return { queue, added: 0 };
     const toAdd = eligible.slice(0, want);
     return { queue: [...queue, ...toAdd], added: toAdd.length };
@@ -2013,7 +2020,10 @@ function ImportView({ cards, setCards, decks }) {
       const existing = new Set(cards.map(c => c.front.toLowerCase()));
       const toAdd = parsed
         .filter(item => item.front && item.back && !existing.has(String(item.front).trim().toLowerCase()))
-        .map(item => newCard(String(item.front).trim(), String(item.back).trim(), item.example||null, resolveDeck(item)));
+        .map(item => {
+          const c = newCard(String(item.front).trim(), String(item.back).trim(), item.example||null, resolveDeck(item));
+          return item.priority === true ? setPriority(c, true) : c;
+        });
       if (toAdd.length === 0 && moved.length === 0) { setMsg('Ei uusia kortteja tuotavaksi (kaikki jo olemassa).'); return; }
       const updated = [...kept, ...toAdd];
       setCards(updated); saveCards(updated);
@@ -2033,6 +2043,8 @@ function ImportView({ cards, setCards, decks }) {
       <p className="text-gray-400 text-sm mb-6">
         Liitä JSON-taulukko muodossa:{' '}
         <code className="text-amber-300">[{"{"}"front":"...", "back":"..."{"}"}]</code>
+        <br />
+        Lisää korttiin <code className="text-amber-300">"priority": true</code>, niin se opetellaan ennen muita uusia kortteja.
       </p>
       <textarea value={text} onChange={e => setText(e.target.value)} rows={10}
         className="w-full bg-gray-800 border border-gray-700 rounded-xl px-4 py-3 text-white focus:outline-none focus:border-amber-500 resize-none font-mono text-sm mb-4"
@@ -2203,6 +2215,13 @@ function ManageView({ cards, setCards, setEditCard, setView, decks }) {
     dbDeleteCard(id);
   }
 
+  function togglePriority(card) {
+    const toggled = setPriority(card, !isPriority(card));
+    const updated = cards.map(c => c.id === card.id ? toggled : c);
+    setCards(updated); saveCards(updated);
+    dbSaveCard(toggled);
+  }
+
   function statusLabel(card) {
     const stage = card.stage || 1;
     if (stage >= 3) return { label: '📝 V3', cls: 'text-emerald-400' };
@@ -2245,6 +2264,15 @@ function ManageView({ cards, setCards, setEditCard, setView, decks }) {
                   title={`Väärin ${card.lapses} kertaa — harkitse kortin uudelleenkirjoitusta`}>
                   🩹 {card.lapses}×
                 </span>
+              )}
+              {card.repetitions === 0 && (
+                <button onClick={() => togglePriority(card)}
+                  className={`text-lg leading-none p-1 shrink-0 transition-colors ${
+                    isPriority(card) ? 'text-amber-400' : 'text-gray-600 hover:text-amber-400'
+                  }`}
+                  title={isPriority(card) ? 'Tärkeä — opetellaan ennen muita uusia. Poista tähti' : 'Merkitse tärkeäksi: opetellaan ennen muita uusia'}>
+                  {isPriority(card) ? '★' : '☆'}
+                </button>
               )}
               <select value={card.deck||'yleinen'}
                 onChange={e=>{
