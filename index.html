@@ -2009,12 +2009,21 @@ function ImportView({ cards, setCards, decks }) {
       if (moveExisting) parsed.forEach(item => {
         if (item.front && item.back) moveTo.set(pairKey(item.front, item.back), resolveDeck(item));
       });
-      const moved = [];
+      // "priority": true on an item that already exists stars that card too, so a
+      // list can be re-pasted just to mark its words. Only unreviewed cards can be
+      // starred — the star orders new cards, see isPriority.
+      const starKeys = new Set(parsed
+        .filter(item => item.priority === true && item.front && item.back)
+        .map(item => pairKey(item.front, item.back)));
+      const changed = [];
+      let movedCount = 0, starredCount = 0;
       const kept = cards.map(c => {
-        const target = moveTo.get(pairKey(c.front, c.back));
-        if (!target || target === (c.deck || 'yleinen')) return c;
-        const m = { ...c, deck: target };
-        moved.push(m);
+        const k = pairKey(c.front, c.back);
+        let m = c;
+        const target = moveTo.get(k);
+        if (target && target !== (c.deck || 'yleinen')) { m = { ...m, deck: target }; movedCount++; }
+        if (starKeys.has(k) && c.repetitions === 0 && !isPriority(c)) { m = setPriority(m, true); starredCount++; }
+        if (m !== c) changed.push(m);
         return m;
       });
       const existing = new Set(cards.map(c => c.front.toLowerCase()));
@@ -2024,14 +2033,15 @@ function ImportView({ cards, setCards, decks }) {
           const c = newCard(String(item.front).trim(), String(item.back).trim(), item.example||null, resolveDeck(item));
           return item.priority === true ? setPriority(c, true) : c;
         });
-      if (toAdd.length === 0 && moved.length === 0) { setMsg('Ei uusia kortteja tuotavaksi (kaikki jo olemassa).'); return; }
+      if (toAdd.length === 0 && changed.length === 0) { setMsg('Ei uusia kortteja tuotavaksi (kaikki jo olemassa).'); return; }
       const updated = [...kept, ...toAdd];
       setCards(updated); saveCards(updated);
-      [...moved, ...toAdd].forEach(c => dbSaveCard(c));
+      [...changed, ...toAdd].forEach(c => dbSaveCard(c));
       setText('');
       const summary = [
         toAdd.length > 0 && `tuotiin ${toAdd.length} uutta korttia`,
-        moved.length > 0 && `siirrettiin ${moved.length} korttia toiseen pakkaan`,
+        movedCount > 0 && `siirrettiin ${movedCount} korttia toiseen pakkaan`,
+        starredCount > 0 && `merkittiin ${starredCount} olemassa olevaa korttia tärkeäksi`,
       ].filter(Boolean).join(', ');
       setMsg(summary[0].toUpperCase() + summary.slice(1));
     } catch (e) { setError('Virheellinen JSON: ' + e.message); }
@@ -2044,7 +2054,7 @@ function ImportView({ cards, setCards, decks }) {
         Liitä JSON-taulukko muodossa:{' '}
         <code className="text-amber-300">[{"{"}"front":"...", "back":"..."{"}"}]</code>
         <br />
-        Lisää korttiin <code className="text-amber-300">"priority": true</code>, niin se opetellaan ennen muita uusia kortteja.
+        Lisää korttiin <code className="text-amber-300">"priority": true</code>, niin se opetellaan ennen muita uusia kortteja. Toimii myös jo tuotuihin, vielä kertaamattomiin kortteihin.
       </p>
       <textarea value={text} onChange={e => setText(e.target.value)} rows={10}
         className="w-full bg-gray-800 border border-gray-700 rounded-xl px-4 py-3 text-white focus:outline-none focus:border-amber-500 resize-none font-mono text-sm mb-4"
