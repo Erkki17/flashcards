@@ -11,7 +11,7 @@
        resolve — breaking the whole in-browser app. 7.25.x defaults to classic. -->
   <script src="https://unpkg.com/@babel/standalone@7.25.9/babel.min.js"></script>
   <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.min.js"></script>
   <style>
     body { background: #111827; }
     .flip-card { perspective: 1000px; }
@@ -70,38 +70,126 @@ async function getUserId() {
   return session?.user?.id ?? null;
 }
 
+// Every row of a PostgREST query. Supabase caps one response at 1000 rows, so a
+// single request silently truncated the review log once it outgrew that.
+async function apiFetchAll(path, pageSize = 1000) {
+  const all = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const rows = await apiFetch(`${path}&limit=${pageSize}&offset=${offset}`);
+    if (!rows) break;
+    all.push(...rows);
+    if (rows.length < pageSize) break;
+  }
+  return all;
+}
+
+// ── Outbox ────────────────────────────────────────────────────────────────────
+// Writes that fail (offline, expired session) wait here and are retried before
+// the next load from the cloud. Without it that load overwrote newer local
+// progress with the stale cloud copy, and offline reviews were lost.
+const OUTBOX_KEY = 'flashcards_outbox_v1';
+function loadOutbox() {
+  try { return { cards: [], deletes: [], logs: [], ...JSON.parse(localStorage.getItem(OUTBOX_KEY) || '{}') }; }
+  catch { return { cards: [], deletes: [], logs: [] }; }
+}
+function saveOutbox(o) { localStorage.setItem(OUTBOX_KEY, JSON.stringify(o)); }
+function queueOutbox(kind, item) {
+  const o = loadOutbox();
+  if (kind === 'logs') o.logs.push(item);
+  else if (!o[kind].includes(item)) o[kind].push(item);
+  if (kind === 'deletes') o.cards = o.cards.filter(id => id !== item);
+  saveOutbox(o);
+}
+
+function cardRow(card, uid) {
+  return {
+    id: String(card.id), user_id: uid,
+    front: card.front, back: card.back,
+    example: card.example || null,
+    deck: card.deck || 'yleinen',
+    stage: card.stage || 1,
+    interval: card.interval, repetitions: card.repetitions,
+    ease_factor: card.easeFactor, next_review: card.nextReview,
+    lapses: card.lapses || 0,
+    review_count: card.reviewCount || 0,
+    last_review: card.lastReview || null,
+  };
+}
+function logRow(entry, uid) {
+  return {
+    id: entry.id,
+    user_id: uid,
+    card_id: String(entry.cardId),
+    reviewed_at: new Date(entry.reviewedAt).toISOString(),
+    rating: entry.rating,
+    state: entry.state,
+    direction: entry.direction,
+    elapsed_days: entry.elapsedDays,
+  };
+}
+async function upsertCards(cards, uid) {
+  if (cards.length === 0) return;
+  await apiFetch('/cards', {
+    method: 'POST',
+    headers: { 'Prefer': 'resolution=merge-duplicates' },
+    body: JSON.stringify(cards.map(c => cardRow(c, uid))),
+  });
+}
+
 // Supabase DB helpers (fire-and-forget — components don't need to await)
 async function dbSaveCard(card) {
   const uid = await getUserId();
-  if (!uid) return;
   try {
-    await apiFetch('/cards', {
-      method: 'POST',
-      headers: { 'Prefer': 'resolution=merge-duplicates' },
-      body: JSON.stringify({
-        id: String(card.id), user_id: uid,
-        front: card.front, back: card.back,
-        example: card.example || null,
-        deck: card.deck || 'yleinen',
-        stage: card.stage || 1,
-        interval: card.interval, repetitions: card.repetitions,
-        ease_factor: card.easeFactor, next_review: card.nextReview,
-        lapses: card.lapses || 0,
-        review_count: card.reviewCount || 0,
-        last_review: card.lastReview || null,
-      }),
-    });
-  } catch(e) { console.error('dbSaveCard:', e.message); }
+    if (!uid) throw new Error('ei istuntoa');
+    await upsertCards([card], uid);
+  } catch(e) {
+    console.error('dbSaveCard:', e.message);
+    queueOutbox('cards', String(card.id));
+  }
 }
 
 async function dbDeleteCard(id) {
   const uid = await getUserId();
-  if (!uid) return;
   try {
+    if (!uid) throw new Error('ei istuntoa');
     await apiFetch(`/cards?id=eq.${encodeURIComponent(String(id))}&user_id=eq.${uid}`, {
       method: 'DELETE',
     });
-  } catch(e) { console.error('dbDeleteCard:', e.message); }
+  } catch(e) {
+    console.error('dbDeleteCard:', e.message);
+    queueOutbox('deletes', String(id));
+  }
+}
+
+// Sends everything the outbox holds. Cards go as their current local state, so
+// a card changed twice offline is sent once. Duplicate log ids are ignored: a
+// row whose first send succeeded but whose reply was lost is not an error.
+// Returns the ids still pending, which the caller must not overwrite.
+async function flushOutbox(localCards) {
+  const o = loadOutbox();
+  if (!o.cards.length && !o.deletes.length && !o.logs.length) return o;
+  const uid = await getUserId();
+  if (!uid) return o;
+  const left = { cards: [], deletes: [], logs: [] };
+  const byId = new Map(localCards.map(c => [String(c.id), c]));
+  const pendingCards = o.cards.map(id => byId.get(id)).filter(Boolean);
+  try { await upsertCards(pendingCards, uid); }
+  catch(e) { console.error('flush cards:', e.message); left.cards = pendingCards.map(c => String(c.id)); }
+  for (const id of o.deletes) {
+    try { await apiFetch(`/cards?id=eq.${encodeURIComponent(id)}&user_id=eq.${uid}`, { method: 'DELETE' }); }
+    catch(e) { left.deletes.push(id); }
+  }
+  if (o.logs.length) {
+    try {
+      await apiFetch('/review_log', {
+        method: 'POST',
+        headers: { 'Prefer': 'resolution=ignore-duplicates' },
+        body: JSON.stringify(o.logs.map(e => logRow(e, uid))),
+      });
+    } catch(e) { console.error('flush logs:', e.message); left.logs = o.logs; }
+  }
+  saveOutbox(left);
+  return left;
 }
 
 async function dbLoadCards() {
@@ -124,72 +212,38 @@ async function dbLoadCards() {
   }
 }
 
-async function dbRecordStudy(wasCorrect) {
-  const uid = await getUserId();
-  if (!uid) return;
-  const today = new Date().toISOString().slice(0, 10);
-  try {
-    const existing = await apiFetch(`/study_history?user_id=eq.${uid}&date=eq.${today}&select=*`);
-    if (existing && existing.length > 0) {
-      const rec = existing[0];
-      await apiFetch(`/study_history?id=eq.${rec.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          reviewed: rec.reviewed + 1,
-          correct: rec.correct + (wasCorrect ? 1 : 0),
-        }),
-      });
-    } else {
-      await apiFetch('/study_history', {
-        method: 'POST',
-        body: JSON.stringify({ user_id: uid, date: today, reviewed: 1, correct: wasCorrect ? 1 : 0 }),
-      });
-    }
-  } catch(e) { console.error('dbRecordStudy:', e.message); }
-}
-
-async function dbLoadHistory() {
-  const uid = await getUserId();
-  if (!uid) return null;
-  try {
-    const data = await apiFetch(`/study_history?user_id=eq.${uid}&select=*`);
-    const h = {};
-    (data || []).forEach(r => { h[r.date] = { reviewed: r.reviewed, correct: r.correct }; });
-    return h;
-  } catch(e) { return null; }
-}
-
 // ── Per-review log ────────────────────────────────────────────────────────────
 // One row per review. This is the data FSRS needs to derive stability and
 // difficulty later — it cannot be backfilled, so it is written from day one.
+// It is also the single source of the day totals and the streak, so every
+// device shows the same numbers.
 // Ratings are stored in FSRS convention so no translation is needed at migration:
 //   Vaikea → 1 (Again), Uudestaan → 2 (Hard), Oikein → 3 (Good).
+// state: 'new' (first ever review), 'review' (a scheduled one), 'relearn' (seen
+// again in the same session after a miss), 'cram' (whole-deck review).
 const FSRS_RATING = { 1: 1, 2: 2, 4: 3 };
 
 async function dbLogReview(entry) {
   const uid = await getUserId();
-  if (!uid) return;
   try {
-    await apiFetch('/review_log', {
-      method: 'POST',
-      body: JSON.stringify({
-        id: entry.id,
-        user_id: uid,
-        card_id: String(entry.cardId),
-        reviewed_at: new Date(entry.reviewedAt).toISOString(),
-        rating: entry.rating,
-        state: entry.state,
-        direction: entry.direction,
-        elapsed_days: entry.elapsedDays,
-      }),
-    });
-  } catch(e) { console.error('dbLogReview:', e.message); }
+    if (!uid) throw new Error('ei istuntoa');
+    await apiFetch('/review_log', { method: 'POST', body: JSON.stringify(logRow(entry, uid)) });
+  } catch(e) {
+    console.error('dbLogReview:', e.message);
+    queueOutbox('logs', entry);
+  }
 }
 
 // Undo removes the rating, so the log row must go too or the history lies.
 async function dbDeleteReviewLog(id) {
+  if (!id) return;
+  const o = loadOutbox();
+  if (o.logs.some(e => e.id === id)) {          // never sent — just drop it
+    saveOutbox({ ...o, logs: o.logs.filter(e => e.id !== id) });
+    return;
+  }
   const uid = await getUserId();
-  if (!uid || !id) return;
+  if (!uid) return;
   try {
     await apiFetch(`/review_log?id=eq.${encodeURIComponent(id)}&user_id=eq.${uid}`, {
       method: 'DELETE',
@@ -197,7 +251,7 @@ async function dbDeleteReviewLog(id) {
   } catch(e) { console.error('dbDeleteReviewLog:', e.message); }
 }
 
-// ── Retention analysis ────────────────────────────────────────────────────────
+// ── Day totals & retention ────────────────────────────────────────────────────
 // "Mature" = the card had been held 21+ days when it came up. That is the
 // standard cut-off for real retention; counting young cards inflates the number
 // because you just saw them. Target band for mature retention is 85-90%:
@@ -208,24 +262,122 @@ const EF_FLOOR_MARK   = 1.35; // cards at/below this are stuck near the 1.3 floo
 
 function isLeech(card) { return (card.lapses || 0) >= LEECH_THRESHOLD; }
 
-async function dbLoadRetention() {
+// Both come from the review log, plus reviews still waiting in the outbox. The
+// old study_history table is no longer read: every review was written to it
+// twice (since May), so its counts can't be trusted.
+async function dbLoadReviewStats() {
   const uid = await getUserId();
   if (!uid) return null;
   try {
-    // Only two small columns, and only scheduled reviews — a first sighting carries
-    // no retention information, and a cram answer wasn't due when it was asked.
-    const rows = await apiFetch(
-      `/review_log?user_id=eq.${uid}&state=eq.review&select=rating,elapsed_days&limit=100000`
+    const rows = await apiFetchAll(
+      `/review_log?user_id=eq.${uid}&select=id,reviewed_at,rating,state,elapsed_days&order=reviewed_at`
     );
-    if (!rows) return null;
-    const acc = { mature: 0, matureOk: 0, young: 0, youngOk: 0, logged: rows.length };
-    for (const r of rows) {
-      const ok = r.rating >= 3;
-      if (r.elapsed_days >= MATURE_DAYS) { acc.mature++; if (ok) acc.matureOk++; }
-      else if (r.elapsed_days >= 1)      { acc.young++;  if (ok) acc.youngOk++;  }
+    const sent = new Set(rows.map(r => r.id));
+    for (const e of loadOutbox().logs) {
+      if (!sent.has(e.id)) rows.push({ reviewed_at: e.reviewedAt, rating: e.rating, state: e.state, elapsed_days: e.elapsedDays });
     }
-    return acc;
-  } catch(e) { console.error('dbLoadRetention:', e.message); return null; }
+    const history = {};
+    const retention = { mature: 0, matureOk: 0, young: 0, youngOk: 0, logged: rows.length };
+    for (const r of rows) {
+      const k = dayKey(new Date(r.reviewed_at));
+      const d = history[k] || (history[k] = { reviewed: 0, correct: 0, newCards: 0 });
+      const ok = r.rating >= 3;
+      d.reviewed++;
+      if (ok) d.correct++;
+      if (r.state === 'new') d.newCards++;
+      // Only scheduled reviews say anything about retention: a first sighting
+      // doesn't, and a cram or relearn answer wasn't due when it was asked.
+      if (r.state !== 'review') continue;
+      if (r.elapsed_days >= MATURE_DAYS) { retention.mature++; if (ok) retention.matureOk++; }
+      else if (r.elapsed_days >= 1)      { retention.young++;  if (ok) retention.youngOk++;  }
+    }
+    return { history, retention };
+  } catch(e) { console.error('dbLoadReviewStats:', e.message); return null; }
+}
+
+// ── Account metadata: decks and one-off migrations ────────────────────────────
+// Decks used to live only in localStorage, so each device had its own list and
+// a deck made on the phone was unknown on the laptop. They now also live in the
+// account's user_metadata, which needs no table. Each deck carries updatedAt and
+// a deletion leaves a tombstone, so two devices' lists merge instead of the last
+// writer erasing the other's changes.
+const DECK_TOMBS_KEY = 'flashcards_deck_tombstones_v1';
+function loadDeckTombs() {
+  try { return JSON.parse(localStorage.getItem(DECK_TOMBS_KEY) || '{}'); } catch { return {}; }
+}
+function saveDeckTombs(t) { localStorage.setItem(DECK_TOMBS_KEY, JSON.stringify(t)); }
+
+function mergeDecks(remote, local, tombs) {
+  const byId = new Map();
+  for (const d of [...remote, ...local]) {
+    const prev = byId.get(d.id);
+    const t = d.updatedAt || 0, pt = prev ? prev.updatedAt || 0 : -1;
+    // On a tie a real deck beats a placeholder adopted from its cards
+    if (t > pt || (t === pt && prev.adopted && !d.adopted)) byId.set(d.id, d);
+  }
+  return [...byId.values()].filter(d => !((tombs[d.id] || 0) > (d.updatedAt || 0)));
+}
+
+async function loadAccountMeta() {
+  try {
+    const { data, error } = await sb.auth.getUser();   // server copy, not the cached token
+    if (error || !data?.user) return null;
+    return data.user.user_metadata || {};
+  } catch { return null; }
+}
+
+// Merges this device's decks into the account's and saves the result to both.
+// Returns the merged list, or null when the account can't be reached.
+async function syncDecks(localDecks, meta) {
+  meta = meta || await loadAccountMeta();
+  if (!meta) return null;
+  const tombs = { ...(meta.deckTombstones || {}) };
+  for (const [id, t] of Object.entries(loadDeckTombs())) tombs[id] = Math.max(tombs[id] || 0, t);
+  let merged = mergeDecks(meta.decks || [], localDecks, tombs);
+  const patch = {};
+  // Spanish study has ended: archive every Spanish deck once per account. A deck
+  // restored later carries a newer updatedAt and stays restored on every device.
+  if (!meta.esArchived) {
+    const now = Date.now();
+    merged = merged.map(d => d.lang === 'es' && !d.archived ? { ...d, archived: true, updatedAt: now } : d);
+    patch.esArchived = true;
+  }
+  // Placeholders adopted from cards stay on this device; the real deck syncs
+  const toStore = merged.filter(d => !d.adopted);
+  if (JSON.stringify(toStore) !== JSON.stringify(meta.decks || [])) patch.decks = toStore;
+  if (JSON.stringify(tombs) !== JSON.stringify(meta.deckTombstones || {})) patch.deckTombstones = tombs;
+  if (Object.keys(patch).length > 0) {
+    const { error } = await sb.auth.updateUser({ data: patch });
+    if (error) { console.error('syncDecks:', error.message); return merged; }
+  }
+  saveDeckTombs(tombs);
+  return merged;
+}
+
+// One-off, once per account: cap every interval at 30 days. Until this release
+// sessions pulled in cards that weren't due and each early "Oikein" stretched
+// the interval, so long intervals can't be trusted. Spread over the next 30
+// days so they don't all fall due at once; a remembered card grows from 30.
+const INTERVAL_CAP_DAYS = 30;
+async function capIntervalsOnce(cards, meta) {
+  if (!meta || meta.intervalCap2026) return cards;
+  const now = Date.now(), D = 86400000;
+  const changed = [];
+  const capped = cards.map(c => {
+    if (!(c.interval > INTERVAL_CAP_DAYS)) return c;
+    let h = 0;
+    for (const ch of String(c.id)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+    const u = { ...c, interval: INTERVAL_CAP_DAYS,
+                nextReview: Math.min(c.nextReview, now + (1 + h % INTERVAL_CAP_DAYS) * D) };
+    changed.push(u);
+    return u;
+  });
+  try {
+    await upsertCards(changed, await getUserId());
+  } catch(e) { console.error('capIntervalsOnce:', e.message); return cards; }
+  const { error } = await sb.auth.updateUser({ data: { intervalCap2026: true } });
+  if (error) console.error('capIntervalsOnce flag:', error.message);
+  return capped;
 }
 
 // ── Constants & preloaded data ────────────────────────────────────────────────
@@ -236,11 +388,9 @@ const MIGRATE_KEY   = 'flashcards_migrated_v2';
 const HISTORY_KEY   = 'flashcards_history';
 
 const XP_KEY      = 'flashcards_xp_v1';
-const STREAK_KEY  = 'flashcards_streak_v1';
 const ACHIEVE_KEY = 'flashcards_achieve_v1';
 const DECKS_KEY    = 'flashcards_decks_v1';
 const LAST_DECK_KEY = 'flashcards_last_deck';
-const FIRST_KEY         = 'flashcards_first_launch';
 const SAVED_SESSION_KEY = 'flashcards_session_v1';
 
 // Target languages. A deck carries one; everything language-specific (voice,
@@ -259,6 +409,41 @@ function deckLang(decks, deckId) {
 // invite cross-language interference. Toggle per deck in Pakat.
 const SPANISH_DECK = { id:'espanja', name:'🇪🇸 Espanja', color:'#E11D48', lang:'es', smart:false };
 const DECKS_ES_KEY = 'flashcards_decks_es_v1';
+// Spanish study has ended: every Spanish deck is archived once, on each device.
+const DECKS_ARCHIVE_ES_KEY = 'flashcards_decks_archive_es_v1';
+
+// An archived deck keeps its cards and progress but is left out of every review
+// and count; its cards stay findable in Kortit. Archived and restored in Pakat.
+function archivedDeckIds(decks) {
+  return new Set((decks || []).filter(d => d.archived).map(d => d.id));
+}
+
+// Decks live in localStorage, so a deck created on another device arrives here
+// only as its cards' deck id. Without a deck those cards are invisible in the
+// deck lists, read with the English voice and pulled into smart review. Adopt
+// each unknown id as a deck. The language is a guess from the id (built from
+// the deck name) or from how many of its cards look Spanish.
+const ES_HINT = /[ñ¿¡áéíóú]|\b(el|la|los|las|del|que|es|soy|eres|estoy|son|un|una|por|para|con|muy|hoy|vamos|voy)\b/i;
+function adoptOrphanDecks(decks, cards) {
+  const known = new Set(decks.map(d => d.id));
+  const orphans = new Map();
+  for (const c of cards) {
+    const id = c.deck || 'yleinen';
+    if (known.has(id)) continue;
+    if (!orphans.has(id)) orphans.set(id, []);
+    orphans.get(id).push(c);
+  }
+  if (orphans.size === 0) return decks;
+  const adopted = [...orphans].map(([id, cs]) => {
+    const words = id.replace(/_\d{10,}$/, '').replace(/_+/g, ' ').trim() || id;
+    const looksEs = /espanj|spanish/i.test(id)
+      || cs.filter(c => ES_HINT.test(c.front)).length >= cs.length * 0.3;
+    const lang = looksEs ? 'es' : 'en';
+    return { id, name: `📁 ${words[0].toUpperCase()}${words.slice(1)}`, color: '#6B7280',
+             lang, smart: lang === 'en', archived: lang === 'es', adopted: true, updatedAt: 0 };
+  });
+  return [...decks, ...adopted];
+}
 
 const DEFAULT_DECKS = [
   { id:'rahoitus',    name:'🏦 Rahoitus',    color:'#F59E0B' },
@@ -269,9 +454,12 @@ const DEFAULT_DECKS = [
   SPANISH_DECK,
   { id:'yleinen',     name:'📦 Yleinen',      color:'#6B7280' },
 ];
-const DAILY_GOAL  = 50;
-const RECOVERY_GOAL = 100;
-const COURSE_DATE = new Date('2026-09-01');
+// The day's goal is what the schedule asks for: every card that is due, plus up
+// to this many new ones. A fixed card count (it was 50) could only be met on a
+// light day by reviewing cards early, which inflated their intervals.
+const NEW_PER_DAY     = 15;
+const NEW_FIRST_BATCH = 5;   // new cards in a session's opening queue; the rest arrive as it goes
+const STREAK_MILESTONES = [3, 7, 14, 30, 50, 100];
 const XP_BY_Q = { 1: 1, 2: 2, 4: 3 };
 const LEVELS = [
   { min:0,    name:'Aloittelija'    },
@@ -285,16 +473,14 @@ const LEVELS = [
   { min:3300, name:'Ekspertti'     },
   { min:4300, name:'Mestari'       },
 ];
-const FINANCE_FRONTS = new Set(['revenue','equity','liability','asset','portfolio','yield','dividend','volatility','liquidity','leverage']);
 const TIER_COLORS = ['#CD7F32','#C0C0C0','#FFD700'];
 const ACHIEVEMENTS_DEF = [
   { id:'cards_reviewed', icon:'🃏', name:'Kortinkerääjä', tiers:[{goal:50,lbl:'50 korttia'},{goal:500,lbl:'500 korttia'},{goal:2000,lbl:'2000 korttia'}]},
   { id:'streak',         icon:'🔥', name:'Putken pitäjä', tiers:[{goal:7,lbl:'7 päivää'},{goal:30,lbl:'30 päivää'},{goal:100,lbl:'100 päivää'}]},
-  { id:'finance',        icon:'🎓', name:'Rahoittaja',    tiers:[{goal:10,lbl:'10 sanaa'},{goal:25,lbl:'25 sanaa'},{goal:999,lbl:'Kaikki'}]},
+  { id:'finance',        icon:'🎓', name:'Rahoittaja',    tiers:[{goal:10,lbl:'10 sanaa'},{goal:25,lbl:'25 sanaa'},{goal:50,lbl:'50 sanaa'}]},
   { id:'session',        icon:'⚡', name:'Nopea oppija',  tiers:[{goal:30,lbl:'30 sessiossa'},{goal:75,lbl:'75 sessiossa'},{goal:150,lbl:'150 sessiossa'}]},
   { id:'created',        icon:'📚', name:'Sanaseppä',     tiers:[{goal:25,lbl:'25 luotu'},{goal:100,lbl:'100 luotu'},{goal:250,lbl:'250 luotu'}]},
   { id:'stage2',         icon:'🧠', name:'Mestarioppija', tiers:[{goal:10,lbl:'10 sanaa'},{goal:50,lbl:'50 sanaa'},{goal:150,lbl:'150 sanaa'}]},
-  { id:'recovery',       icon:'💪', name:'Sinnikäs',      tiers:[{goal:1,lbl:'1 kertaa'},{goal:5,lbl:'5 kertaa'},{goal:10,lbl:'10 kertaa'}]},
   { id:'level',          icon:'🏆', name:'Ekspertti',     tiers:[{goal:5,lbl:'Taso 5'},{goal:8,lbl:'Taso 8'},{goal:10,lbl:'Taso 10'}]},
 ];
 
@@ -502,6 +688,19 @@ function gradeAnswer(input, answerField) {
 }
 
 function isDue(card)     { return card.nextReview <= Date.now(); }
+// Never reviewed. interval stays 0 until the first rating (a miss sets it to 1),
+// which also covers cards reviewed before reviewCount existed.
+function isNew(card)     { return !(card.interval > 0) && !(card.reviewCount > 0); }
+function isDueReview(card) { return !isNew(card) && isDue(card); }
+
+// What today still asks for, over the given cards (pass only active decks).
+function dailyPlan(cards, history) {
+  const today = history[dateStr(0)] || { reviewed: 0, correct: 0, newCards: 0 };
+  const dueReviews = cards.filter(isDueReview).length;
+  const newLeft = Math.max(0, Math.min(NEW_PER_DAY - (today.newCards || 0), cards.filter(isNew).length));
+  const remaining = dueReviews + newLeft;
+  return { today, dueReviews, newLeft, remaining, done: today.reviewed > 0 && remaining === 0 };
+}
 // A starred new card is introduced before the other new cards. The star lives in
 // nextReview (a timestamp far in the past) so it syncs without a schema change;
 // the first review reschedules the card through sm2 and the star goes with it.
@@ -568,29 +767,40 @@ function saveAutoSpeak(v) { localStorage.setItem(AUTOSPEAK_KEY, v ? '1' : '0'); 
 function loadHistory() {
   try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '{}'); } catch { return {}; }
 }
-function recordStudy(wasCorrect) {
-  const key = new Date().toISOString().slice(0, 10);
+function saveHistory(h) { localStorage.setItem(HISTORY_KEY, JSON.stringify(h)); }
+// This device's running count for today. The review log is the real record:
+// each sync replaces these numbers with totals computed from it.
+function recordStudy(wasCorrect, wasNew, sign = 1) {
+  const key = dateStr(0);
   const h = loadHistory();
-  const d = h[key] || { reviewed: 0, correct: 0 };
-  d.reviewed += 1;
-  if (wasCorrect) d.correct += 1;
+  const d = h[key] || { reviewed: 0, correct: 0, newCards: 0 };
+  d.reviewed = Math.max(0, d.reviewed + sign);
+  if (wasCorrect) d.correct = Math.max(0, d.correct + sign);
+  if (wasNew) d.newCards = Math.max(0, (d.newCards || 0) + sign);
   h[key] = d;
-  localStorage.setItem(HISTORY_KEY, JSON.stringify(h));
-  dbRecordStudy(wasCorrect); // async cloud sync
+  saveHistory(h);
 }
+// Consecutive days with at least one review, counting today only once it has
+// one. Computed from the history, which comes from the review log, so every
+// device shows the same streak.
 function getStreak(history) {
-  const today = new Date();
-  const todayKey = today.toISOString().slice(0, 10);
-  const start = (history[todayKey]?.reviewed > 0) ? 0 : 1;
+  const start = (history[dateStr(0)]?.reviewed > 0) ? 0 : 1;
   let streak = 0;
-  for (let i = start; i < 365; i++) {
-    const d = new Date(today);
-    d.setDate(d.getDate() - i);
-    const k = d.toISOString().slice(0, 10);
-    if (history[k]?.reviewed > 0) streak++;
+  for (let i = start; i < 3650; i++) {
+    if (history[dateStr(-i)]?.reviewed > 0) streak++;
     else break;
   }
   return streak;
+}
+function longestStreak(history) {
+  const days = Object.keys(history).filter(k => history[k].reviewed > 0).sort();
+  let best = 0, run = 0, prev = null;
+  for (const k of days) {
+    const d = new Date(k + 'T12:00:00');
+    run = prev && Math.round((d - prev) / 86400000) === 1 ? run + 1 : 1;
+    best = Math.max(best, run); prev = d;
+  }
+  return best;
 }
 
 // XP helpers
@@ -606,14 +816,14 @@ function getXpProgress(xp) {
   return {levelIdx:i,level:i+1,name:LEVELS[i].name,xpInLevel:xp-cur,xpNeeded:next-cur,nextName:LEVELS[i+1]?.name};
 }
 
-// Streak helpers (stored in localStorage, updated on card review)
-function loadStreak() {
-  try { return JSON.parse(localStorage.getItem(STREAK_KEY)||'null')||{current:0,longest:0,lastGoalDate:null,inRecovery:false,baseStreak:0,recoveries:0}; }
-  catch { return {current:0,longest:0,lastGoalDate:null,inRecovery:false,baseStreak:0,recoveries:0}; }
+// Local calendar day, YYYY-MM-DD. toISOString() gives the UTC day, which put
+// reviews done between midnight and 2–3 am Finnish time on the previous day.
+function dayKey(d = new Date()) {
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
-function saveStreak(s) { localStorage.setItem(STREAK_KEY, JSON.stringify(s)); }
-function dateStr(offsetDays=0) {
-  const d=new Date(); d.setDate(d.getDate()+offsetDays); return d.toISOString().slice(0,10);
+function dateStr(offsetDays = 0) {
+  const d = new Date(); d.setDate(d.getDate() + offsetDays); return dayKey(d);
 }
 
 // Deck helpers
@@ -628,6 +838,11 @@ function loadDecks() {
                        : [...decks.slice(0, i), SPANISH_DECK, ...decks.slice(i)];
     }
     localStorage.setItem(DECKS_ES_KEY, '1');
+    localStorage.setItem(DECKS_KEY, JSON.stringify(decks));
+  }
+  if (!localStorage.getItem(DECKS_ARCHIVE_ES_KEY)) {
+    decks = decks.map(d => d.lang === 'es' ? { ...d, archived: true, updatedAt: d.updatedAt || 1 } : d);
+    localStorage.setItem(DECKS_ARCHIVE_ES_KEY, '1');
     localStorage.setItem(DECKS_KEY, JSON.stringify(decks));
   }
   return decks;
@@ -646,55 +861,24 @@ function loadSavedSession() {
 function saveSavedSession(data) { localStorage.setItem(SAVED_SESSION_KEY, JSON.stringify(data)); }
 function clearSavedSession()    { localStorage.removeItem(SAVED_SESSION_KEY); }
 
-// Call after each review to update streak state; returns {streakData, goalJustMet, recoveryJustDone, newMilestone}
-function updateStreak(todayCount) {
-  const today=dateStr(0), yesterday=dateStr(-1), dayBefore=dateStr(-2);
-  let s=loadStreak();
-  // Validate stale state from previous days
-  if (s.lastGoalDate && s.lastGoalDate < dayBefore) {
-    if (s.inRecovery) s={...s,current:0,inRecovery:false,baseStreak:0}; // recovery failed
-    else if (s.lastGoalDate < dayBefore) s={...s,current:0,inRecovery:false}; // 2+ days missed
-  } else if (s.lastGoalDate===dayBefore && !s.inRecovery && s.current>0) {
-    s={...s,inRecovery:true,baseStreak:s.current}; // enter recovery
-  }
-  let goalJustMet=false, recoveryJustDone=false;
-  const MILESTONES=[3,7,14,30,100];
-  let newMilestone=null;
-  if (!s.inRecovery && todayCount===DAILY_GOAL && s.lastGoalDate!==today) {
-    const consecutive=s.lastGoalDate===yesterday;
-    const newCurrent=consecutive?s.current+1:1;
-    s={...s,current:newCurrent,longest:Math.max(newCurrent,s.longest),lastGoalDate:today,inRecovery:false};
-    goalJustMet=true;
-    if (MILESTONES.includes(newCurrent)) newMilestone=newCurrent;
-  } else if (s.inRecovery && todayCount===RECOVERY_GOAL && s.lastGoalDate!==today) {
-    const newCurrent=s.baseStreak+1;
-    s={...s,current:newCurrent,longest:Math.max(newCurrent,s.longest),lastGoalDate:today,inRecovery:false,recoveries:s.recoveries+1};
-    recoveryJustDone=true;
-    if (MILESTONES.includes(newCurrent)) newMilestone=newCurrent;
-  }
-  saveStreak(s);
-  return {streakData:s,goalJustMet,recoveryJustDone,newMilestone};
-}
-
 // Achievement helpers
 function loadAchievements() {
   try { return JSON.parse(localStorage.getItem(ACHIEVE_KEY)||'null')||{}; }
   catch { return {}; }
 }
 function saveAchievements(a) { localStorage.setItem(ACHIEVE_KEY, JSON.stringify(a)); }
-function computeAchieveValues(cards,history,streakData,sessionCards) {
+function computeAchieveValues(cards,history,sessionCards) {
   const totalReviewed=Object.values(history).reduce((s,d)=>s+(d.reviewed||0),0);
-  const financeMastered=cards.filter(c=>FINANCE_FRONTS.has(c.front.toLowerCase())&&c.repetitions>=3).length;
+  const financeMastered=cards.filter(c=>c.deck==='rahoitus'&&c.repetitions>=3).length;
   const stage2=cards.filter(c=>(c.stage||1)>=2).length;
   const level=getLevelIdx(loadXP())+1;
   return {
     cards_reviewed: totalReviewed,
-    streak: streakData.current,
+    streak: getStreak(history),
     finance: financeMastered,
     session: sessionCards,
     created: cards.length,
     stage2,
-    recovery: streakData.recoveries||0,
     level,
   };
 }
@@ -711,24 +895,9 @@ function checkNewAchievements(values, prevAchievements) {
   return newUnlocks;
 }
 function totalAchievements(achievements) {
-  return Object.values(achievements).reduce((s,v)=>s+v,0);
+  return ACHIEVEMENTS_DEF.reduce((s,a)=>s+(achievements[a.id]||0),0);
 }
 function maxAchievements() { return ACHIEVEMENTS_DEF.length*3; }
-
-// Course countdown
-function getCourseCountdown() {
-  const now=new Date();
-  const diff=COURSE_DATE-now;
-  if(diff<=0) return {days:0,done:true,pct:100};
-  const days=Math.ceil(diff/86400000);
-  const firstStr=localStorage.getItem(FIRST_KEY);
-  if(!firstStr) localStorage.setItem(FIRST_KEY, now.toISOString().slice(0,10));
-  const first=new Date(localStorage.getItem(FIRST_KEY)||now.toISOString().slice(0,10));
-  const total=COURSE_DATE-first;
-  const elapsed=now-first;
-  const pct=Math.min(100,Math.round(elapsed/total*100));
-  return {days,done:false,pct};
-}
 
 // Smart sort: prioritize overdue 7+ days, then lowest easeFactor, then new cards
 function smartSort(dueCards) {
@@ -862,7 +1031,7 @@ function NavBar({ view, setView, dueCount, email, syncing, onSync }) {
     { id: 'add',     label: 'Lisää kortti' },
     { id: 'import',  label: 'Tuo kortit' },
     { id: 'manage',  label: 'Kortit' },
-    { id: 'decks',   label: 'Paket' },
+    { id: 'decks',   label: 'Pakat' },
     { id: 'stats',   label: 'Tilastot' },
     { id: 'grammar', label: 'Kielioppi' },
   ];
@@ -897,7 +1066,9 @@ function NavBar({ view, setView, dueCount, email, syncing, onSync }) {
 // ── Home ──────────────────────────────────────────────────────────────────────
 
 function HomeView({ cards, setView, direction, setDirection, decks, onStudyDeck, onCramDeck, onSmartStudy, savedSession, onResume, onDismissSession }) {
-  const due    = cards.filter(isDue).length;
+  const history = loadHistory();
+  const plan    = dailyPlan(cards, history);
+  const streak  = getStreak(history);
   const total  = cards.length;
   const stage1 = cards.filter(c => (c.stage || 1) === 1).length;
   const stage2 = cards.filter(c => c.stage === 2).length;
@@ -916,7 +1087,7 @@ function HomeView({ cards, setView, direction, setDirection, decks, onStudyDeck,
         </div>
       </div>
       <div className="grid grid-cols-2 gap-4 mt-8 mb-4">
-        <StatCard label="Erääntynyt tänään" value={due} accent />
+        <StatCard label="Kerrattavana nyt" value={plan.dueReviews} accent />
         <StatCard label="Kortteja yhteensä" value={total} />
       </div>
       <div className="grid grid-cols-3 gap-4 mb-8">
@@ -924,28 +1095,23 @@ function HomeView({ cards, setView, direction, setDirection, decks, onStudyDeck,
         <StatCard label="✍️ Tuotto (V2)"    value={stage2} hint="suomi → vieras kieli, kirjoittaen" />
         <StatCard label="📝 Käyttö (V3)"    value={stage3} hint="lauseyhteys · aukkotehtävä" />
       </div>
-      {/* Streak progress */}
+      {/* Today's goal: everything due plus today's new cards */}
       {(() => {
-        const s = loadStreak();
-        const todayH = loadHistory();
-        const todayCount = todayH[dateStr(0)]?.reviewed || 0;
-        const goal = s.inRecovery ? RECOVERY_GOAL : DAILY_GOAL;
-        const pct = Math.min(100, Math.round(todayCount/goal*100));
+        const doneToday = plan.today.reviewed;
+        const pct = plan.done ? 100 : Math.round(doneToday / Math.max(1, doneToday + plan.remaining) * 100);
         return (
           <div className="mb-4 bg-gray-800 rounded-xl p-4">
-            {s.inRecovery ? (
-              <div className="text-orange-400 text-sm font-medium mb-2">
-                😰 Eilen jäi välistä — opiskele {RECOVERY_GOAL} korttia pelastaaksesi putken!
-              </div>
-            ) : s.current > 0 && [3,7,14,30,100].includes(s.current) ? (
-              <div className="text-amber-400 text-sm font-medium mb-2">🔥 {s.current} päivän putki! Loistava!</div>
-            ) : null}
-            <div className="flex justify-between text-xs text-gray-400 mb-1">
-              <span>{s.inRecovery ? `🆘 Putken pelastus: ${todayCount}/${goal}` : `Tänään: ${todayCount}/${goal} korttia`}</span>
-              <span>🔥 {s.current} pv</span>
+            {STREAK_MILESTONES.includes(streak) && (
+              <div className="text-amber-400 text-sm font-medium mb-2">🔥 {streak} päivän putki! Loistava!</div>
+            )}
+            <div className="flex justify-between gap-3 text-xs text-gray-400 mb-1">
+              <span>{plan.done
+                ? `✅ Päivän tavoite tehty · ${doneToday} kertausta`
+                : `Tänään: ${doneToday} tehty · jäljellä ${plan.dueReviews} kerrattavaa + ${plan.newLeft} uutta`}</span>
+              <span className="whitespace-nowrap">🔥 {streak} pv</span>
             </div>
             <div className="w-full bg-gray-700 rounded-full h-2.5">
-              <div className={`h-2.5 rounded-full transition-all ${s.inRecovery?'bg-orange-500':pct>=100?'bg-green-500':'bg-amber-500'}`}
+              <div className={`h-2.5 rounded-full transition-all ${plan.done ? 'bg-green-500' : 'bg-amber-500'}`}
                 style={{width:`${pct}%`}} />
             </div>
           </div>
@@ -967,35 +1133,6 @@ function HomeView({ cards, setView, direction, setDirection, decks, onStudyDeck,
               <div className="h-2.5 rounded-full bg-purple-500 transition-all" style={{width:`${pct}%`}} />
             </div>
             {prog.nextName && <div className="text-gray-600 text-xs mt-1">Seuraava: {prog.nextName}</div>}
-          </div>
-        );
-      })()}
-
-      {/* Countdown */}
-      {(() => {
-        const {days, done, pct} = getCourseCountdown();
-        const isRed = days < 7;
-        const isAmber = days < 30 && !isRed;
-        return (
-          <div className={`mb-6 rounded-xl p-4 border ${isRed?'border-red-500/40 bg-red-900/20':isAmber?'border-amber-500/40 bg-amber-900/10':'border-gray-700 bg-gray-800'}`}>
-            {done ? (
-              <p className="text-amber-400 font-medium">🎓 Kurssi on alkanut — olet valmis!</p>
-            ) : (
-              <>
-                <div className="flex justify-between items-center mb-2">
-                  <span className={`text-sm font-medium ${isRed?'text-red-400':isAmber?'text-amber-400':'text-gray-300'}`}>
-                    ⏳ Rahoituksen kurssi alkaa {days} päivän kuluttua
-                    {isRed && ' — Viimeinen viikko, anna kaikkesi! 💪'}
-                  </span>
-                  <span className="text-gray-500 text-xs">{pct}%</span>
-                </div>
-                <div className="w-full bg-gray-700 rounded-full h-2">
-                  <div className={`h-2 rounded-full transition-all ${isRed?'bg-red-500':isAmber?'bg-amber-500':'bg-blue-500'}`}
-                    style={{width:`${pct}%`}} />
-                </div>
-                <div className="text-gray-600 text-xs mt-1">Matka B1 → B2</div>
-              </>
-            )}
           </div>
         );
       })()}
@@ -1038,12 +1175,14 @@ function HomeView({ cards, setView, direction, setDirection, decks, onStudyDeck,
           <button onClick={() => onStudyDeck(null)}
             className="w-full flex items-center justify-between px-4 py-3 bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white font-medium rounded-xl transition-colors">
             <span>📖 Kaikki kortit</span>
-            <span className="text-sm opacity-60">{due} erääntynyt →</span>
+            <span className="text-sm opacity-60">{plan.remaining} tänään →</span>
           </button>
           {/* Per-deck rows */}
           {decks.map(deck => {
             const deckCards = cards.filter(c => c.deck === deck.id);
-            const dueCount  = deckCards.filter(isDue).length;
+            // Due reviews plus the new cards today's allowance would let in
+            const dueCount  = deckCards.filter(isDueReview).length
+                            + Math.min(plan.newLeft, deckCards.filter(isNew).length);
             const mastered  = deckCards.filter(c => c.repetitions >= 3).length;
             if (deckCards.length === 0) return null;
             return (
@@ -1093,14 +1232,11 @@ function StatCard({ label, value, accent, hint }) {
 
 // ── Session Summary ───────────────────────────────────────────────────────────
 
-function SessionSummaryView({ sessionCards, sessionXP, history, streakData, onDone, onCram, cramCount, isCram }) {
-  const todayKey = dateStr(0);
-  const todayCount = history[todayKey]?.reviewed || 0;
+function SessionSummaryView({ sessionCards, sessionXP, plan, streak, onDone, onCram, cramCount, isCram }) {
+  const todayCount = plan.today.reviewed;
   const xp = loadXP();
   const prog = getXpProgress(xp);
-  const inRecovery = streakData.inRecovery;
-  const goal = inRecovery ? RECOVERY_GOAL : DAILY_GOAL;
-  const pct = Math.min(100, Math.round(todayCount / goal * 100));
+  const pct = plan.done ? 100 : Math.round(todayCount / Math.max(1, todayCount + plan.remaining) * 100);
 
   const msgs = ['Hienoa työtä! 💪','Jatka samaan malliin! 🚀','Olet oppimiskoneessa! 🔥','Loistava suoritus! ⭐','Edistyt hienosti! 📈'];
   const msg = msgs[Math.floor(Math.random()*msgs.length)];
@@ -1121,17 +1257,19 @@ function SessionSummaryView({ sessionCards, sessionXP, history, streakData, onDo
             <div className="text-gray-500 text-xs mt-1">XP ansaittu</div>
           </div>
           <div className="bg-gray-900 rounded-xl p-4">
-            <div className="text-2xl font-bold text-orange-400">🔥 {streakData.current}</div>
+            <div className="text-2xl font-bold text-orange-400">🔥 {streak}</div>
             <div className="text-gray-500 text-xs mt-1">Päivän putki</div>
           </div>
         </div>
         <div>
           <div className="flex justify-between text-xs text-gray-400 mb-1">
-            <span>{inRecovery ? '🆘 Putken pelastus' : 'Tänään'}: {todayCount}/{goal}</span>
+            <span>{plan.done
+              ? `✅ Päivän tavoite tehty · ${todayCount} kertausta`
+              : `Tänään ${todayCount} tehty · jäljellä ${plan.dueReviews} kerrattavaa + ${plan.newLeft} uutta`}</span>
             <span>{pct}%</span>
           </div>
           <div className="w-full bg-gray-700 rounded-full h-3">
-            <div className={`h-3 rounded-full transition-all ${inRecovery?'bg-orange-500':pct>=100?'bg-green-500':'bg-amber-500'}`}
+            <div className={`h-3 rounded-full transition-all ${plan.done?'bg-green-500':'bg-amber-500'}`}
               style={{width:`${pct}%`}} />
           </div>
         </div>
@@ -1214,8 +1352,10 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
   // Which cards this session draws from. Declared before the queue state below,
   // whose initialiser uses it. Smart mode skips decks opted out of the mix.
   const nonSmartDecks = new Set((decks || []).filter(d => d.smart === false).map(d => d.id));
+  const archived      = archivedDeckIds(decks);
   function inScope(c) {
     if (studyDeck != null)     return c.deck === studyDeck;
+    if (archived.has(c.deck || 'yleinen')) return false;
     if (studyMode === 'smart') return !nonSmartDecks.has(c.deck || 'yleinen');
     return true;
   }
@@ -1226,14 +1366,19 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
       // Restore from saved session; in-progress (seenIds) cards go first
       const cardMap = new Map(cards.map(c => [c.id, c]));
       const seenSet = new Set(savedSession.seenIds || []);
-      const restored = (savedSession.queueIds || []).map(id => cardMap.get(id)).filter(Boolean);
+      // inScope drops cards whose deck was archived after the session was saved
+      const restored = (savedSession.queueIds || []).map(id => cardMap.get(id)).filter(Boolean).filter(inScope);
       const inProgress = restored.filter(c => seenSet.has(c.id));
       const fresh = restored.filter(c => !seenSet.has(c.id));
       return [...inProgress, ...fresh];
     }
     if (isCram) return shuffle(cards.filter(inScope));
-    if (studyMode === 'smart') return smartSort(cards.filter(c => isDue(c) && inScope(c)));
-    return priorityFirst(cards.filter(c => isDue(c) && inScope(c)));
+    // Due reviews and a first handful of new cards. Cards that aren't due yet
+    // are never pulled in: reviewing them early stretched their intervals.
+    const reviews = cards.filter(c => inScope(c) && isDueReview(c));
+    const ordered = studyMode === 'smart' ? smartSort(reviews)
+                  : [...reviews].sort((a, b) => a.nextReview - b.nextReview);
+    return [...ordered, ...newCardsFor(ordered, new Set(), cards, NEW_FIRST_BATCH)];
   });
   const [doneIds,      setDoneIds]      = useState(() =>
     savedSession ? new Set(savedSession.doneIds || []) : new Set()
@@ -1270,6 +1415,10 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
   const recentRef    = useRef([]);   // last 10 outcomes, drives how fast new cards arrive
   const replayRef    = useRef(null); // replays the listening prompt, wired below
   const canRateRef  = useRef(true); // false when retype required but not done
+  // Cards already rated this session; a later rating of one is relearning
+  const ratedRef     = useRef(new Set(
+    savedSession && savedSession.day === dateStr(0) ? savedSession.ratedIds || [] : []
+  ));
 
   // ── Derived values ───────────────────────────────────────────────────────────
   const card         = liveQueue[0];
@@ -1283,10 +1432,7 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
   const uniqueInLive = new Set(liveQueue.map(c => c.id)).size;
   const totalUnique  = doneIds.size + uniqueInLive;
   const progressPct  = totalUnique > 0 ? Math.round(doneIds.size / totalUnique * 100) : 0;
-  const liveIds      = new Set(liveQueue.map(c => c.id));
-  const unseenCount  = cards.filter(c =>
-    inScope(c) && !doneIds.has(c.id) && !liveIds.has(c.id)
-  ).length;
+  const newLeftCount = isCram ? 0 : newCardsFor(liveQueue, doneIds, cards, Infinity).length;
 
   // ── Auto-inject helper (fires when queue < 20 total cards) ───────────────────
   // How many new cards to pull in, based on how the last 10 reviews went.
@@ -1306,16 +1452,26 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
     return n;
   }
 
-  function autoInject(queue, done) {
-    if (queue.length >= 20) return { queue, added: 0 };
+  // New cards today's allowance still lets in, after those already waiting in
+  // `queue` (not rated yet) and those introduced earlier today.
+  function newCardsFor(queue, done, allCards, want) {
+    const byId = new Map(allCards.map(c => [c.id, c]));
+    const waiting = new Set(queue.filter(c => isNew(byId.get(c.id) || c)).map(c => c.id)).size;
+    const introduced = loadHistory()[dateStr(0)]?.newCards || 0;
+    const allowance = NEW_PER_DAY - introduced - waiting;
+    if (allowance <= 0) return [];
+    const ids = new Set(queue.map(c => c.id));
+    return priorityFirst(allCards.filter(c => inScope(c) && isNew(c) && !done.has(c.id) && !ids.has(c.id)))
+      .slice(0, Math.min(want, allowance));
+  }
+
+  // Only ever new cards. It used to take any card in scope, so every session
+  // drained the whole deck and reviewed not-yet-due cards early.
+  function autoInject(queue, done, allCards) {
+    if (isCram || queue.length >= 20) return { queue, added: 0 };
     const want = injectCount(queue.length);
     if (want === 0) return { queue, added: 0 };
-    const ids = new Set(queue.map(c => c.id));
-    const eligible = priorityFirst(cards.filter(c =>
-      inScope(c) && !done.has(c.id) && !ids.has(c.id)
-    ));
-    if (eligible.length === 0) return { queue, added: 0 };
-    const toAdd = eligible.slice(0, want);
+    const toAdd = newCardsFor(queue, done, allCards, want);
     return { queue: [...queue, ...toAdd], added: toAdd.length };
   }
 
@@ -1325,6 +1481,8 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
       queueIds:  queue.map(c => c.id),
       doneIds:   [...done],
       seenIds:   [...seen],
+      ratedIds:  [...ratedRef.current],
+      day:       dateStr(0),
       studyDeck,
       studyMode,
     });
@@ -1375,9 +1533,9 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
         e.preventDefault(); replayRef.current?.(); return;
       }
       if (phase === 'answered' && canRateRef.current) {
-        if      (e.key === 'ArrowLeft')  { e.preventDefault(); rateRef.current(1); }
-        else if (e.key === 'ArrowDown')  { e.preventDefault(); rateRef.current(2); }
-        else if (e.key === 'ArrowRight') { e.preventDefault(); rateRef.current(4); }
+        if      (e.key === 'ArrowLeft')  { e.preventDefault(); rateRef.current?.(1); }
+        else if (e.key === 'ArrowDown')  { e.preventDefault(); rateRef.current?.(2); }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); rateRef.current?.(4); }
       }
     }
     window.addEventListener('keydown', onKey);
@@ -1391,8 +1549,8 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
       <SessionSummaryView
         sessionCards={sessionCards}
         sessionXP={sessionXP}
-        history={loadHistory()}
-        streakData={loadStreak()}
+        plan={dailyPlan(cards.filter(c => !archived.has(c.deck || 'yleinen')), loadHistory())}
+        streak={getStreak(loadHistory())}
         onDone={onDone}
         onCram={studyDeck != null ? () => onCram(studyDeck) : null}
         cramCount={cards.filter(inScope).length}
@@ -1427,6 +1585,8 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
     // Drop the log row for the rating being reversed
     if (lastLogIdRef.current) { dbDeleteReviewLog(lastLogIdRef.current); lastLogIdRef.current = null; }
     recentRef.current = recentRef.current.slice(0, -1);  // un-count it for the injector
+    ratedRef.current = undoSnapshot.rated;
+    recordStudy(undoSnapshot.isCorrect, undoSnapshot.countsAsNew, -1);
     // Restore card to pre-rating state
     const restoredCards = cards.map(c => c.id === undoSnapshot.card.id ? undoSnapshot.card : c);
     setCards(restoredCards); saveCards(restoredCards); dbSaveCard(undoSnapshot.card);
@@ -1440,42 +1600,56 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
 
   // ── Rate card ────────────────────────────────────────────────────────────────
   function rate(quality) {
+    // The queue holds a card as it was when queued, so after a requeue that copy
+    // is stale. Rating from it erased the earlier miss: fail a 20-day card, get
+    // it right later in the session, and it came out at 50 days.
+    const cur = cards.find(c => c.id === card.id) || card;
+    const stage = cur.stage || 1;
+    // Only a card's first rating in a session moves its schedule. A later one
+    // follows a miss: that is relearning, and the shortened interval stands.
+    const first = !ratedRef.current.has(cur.id);
+    const wasNew = isNew(cur);
+    const countsAsNew = wasNew && first && !isCram;
+    const isCorrect = quality >= 4;
+
     // Save snapshot BEFORE any changes so undo can fully reverse this rating
     if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
-    setUndoSnapshot({ card: { ...card }, liveQueue: [...liveQueue], doneIds: new Set(doneIds) });
+    setUndoSnapshot({ card: { ...cur }, liveQueue: [...liveQueue], doneIds: new Set(doneIds),
+                      rated: new Set(ratedRef.current), isCorrect, countsAsNew });
     undoTimerRef.current = setTimeout(() => setUndoSnapshot(null), 8000);
 
-    const isCorrect = quality >= 4;
+    const active = cs => cs.filter(c => !archived.has(c.deck || 'yleinen'));
+    const remainingBefore = dailyPlan(active(cards), loadHistory()).remaining;
     recentRef.current = [...recentRef.current, isCorrect].slice(-10);
-    recordStudy(isCorrect);
-    dbRecordStudy(isCorrect);
+    recordStudy(isCorrect, countsAsNew);
+    ratedRef.current.add(cur.id);
 
-    // Review log — written before the card is mutated so `card` still holds the
+    // Review log — written before the card is mutated so `cur` still holds the
     // pre-review state the elapsed interval is measured from.
     const logId = crypto.randomUUID();
     const now   = Date.now();
     dbLogReview({
       id: logId,
-      cardId: card.id,
+      cardId: cur.id,
       reviewedAt: now,
       rating: FSRS_RATING[quality] ?? 3,
-      state: isCram ? 'cram' : (card.reviewCount || 0) === 0 ? 'new' : 'review',
+      state: isCram ? 'cram' : !first ? 'relearn' : wasNew ? 'new' : 'review',
       direction: effectiveDir,
-      elapsedDays: card.lastReview
-        ? Math.max(0, Math.round((now - card.lastReview) / 86400000))
+      elapsedDays: cur.lastReview
+        ? Math.max(0, Math.round((now - cur.lastReview) / 86400000))
         : 0,
     });
     lastLogIdRef.current = logId;
 
     let newCards = cards;
-    if (!isCram) {
-      let updated = sm2(card, quality);
-      updated = { ...updated, stage: cardStage };
-      if (cardStage === 1 && updated.repetitions >= STAGE2_AT) {
+    if (!isCram && first) {
+      let updated = sm2(cur, quality);
+      updated = { ...updated, stage };
+      if (stage === 1 && updated.repetitions >= STAGE2_AT) {
         updated = { ...updated, stage: 2 };
         setGraduated('🎉 Sana siirtyy tuottovaiheeseen!');
         setTimeout(() => setGraduated(null), 4000);
-      } else if (cardStage === 2 && updated.repetitions >= STAGE3_AT && makeCloze(card.example, card.front)) {
+      } else if (stage === 2 && updated.repetitions >= STAGE3_AT && makeCloze(cur.example, cur.front)) {
         // Only cards whose example sentence yields a cloze move on; the rest
         // keep practising production, which is still the right task for them.
         updated = { ...updated, stage: 3 };
@@ -1496,17 +1670,16 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
     setSessionXP(x => x + xpEarned);
     setSessionCards(n => n + 1);
 
-    // Streak
-    const todayHistory = loadHistory();
-    const todayCount = todayHistory[dateStr(0)]?.reviewed || 0;
-    const { goalJustMet, recoveryJustDone, newMilestone } = updateStreak(todayCount);
-    if (goalJustMet)      setStreakToast('🔥 Päivän tavoite saavutettu!');
-    if (recoveryJustDone) setStreakToast('💪 Putki pelastettu!');
-    if (newMilestone)     setStreakToast(`🔥 ${newMilestone} päivän putki!`);
-    if (goalJustMet || recoveryJustDone || newMilestone) setTimeout(() => setStreakToast(null), 3500);
+    // Streak and today's goal
+    const hist = loadHistory();
+    const streakNow = getStreak(hist);
+    let toast = null;
+    if (hist[dateStr(0)]?.reviewed === 1 && STREAK_MILESTONES.includes(streakNow)) toast = `🔥 ${streakNow} päivän putki!`;
+    if (remainingBefore > 0 && dailyPlan(active(newCards), hist).remaining === 0) toast = '🔥 Päivän tavoite saavutettu!';
+    if (toast) { setStreakToast(toast); setTimeout(() => setStreakToast(null), 3500); }
 
     // Achievements
-    const achVals = computeAchieveValues(newCards, loadHistory(), loadStreak(), sessionCards + 1);
+    const achVals = computeAchieveValues(newCards, hist, sessionCards + 1);
     const prevAch = loadAchievements();
     const newUnlocks = checkNewAchievements(achVals, prevAch);
     if (Object.keys(newUnlocks).length > 0) saveAchievements({ ...prevAch, ...newUnlocks });
@@ -1533,7 +1706,7 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
     }
 
     // Auto-inject new cards when queue drops below 20
-    const { queue: injectedQueue, added } = autoInject(newQueue, newDone);
+    const { queue: injectedQueue, added } = autoInject(newQueue, newDone, newCards);
     if (added > 0) {
       setNewCardsMsg(`✨ ${added} uutta korttia lisätty`);
       setTimeout(() => setNewCardsMsg(null), 2500);
@@ -1543,7 +1716,9 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
     setLetterHintLevel(0); setRetypeValue(''); setRetypeError(false); setPendingQuality(null); setTypoPending(false);
   }
 
-  rateRef.current = rate;
+  // Arrow keys rate like the buttons: in typing modes a miss goes through the
+  // retype step first. They used to call rate() directly and skip it.
+  rateRef.current = isTyping ? handleFiEnRate : rate;
   replayRef.current = () => speak(shortAnswerDisplay, lang);
 
   // Called when Vaikea or Uudestaan is pressed in FI→EN mode — triggers retype first
@@ -1696,7 +1871,7 @@ function StudyView({ cards, setCards, direction, setDirection, onDone, onCram, s
 
       {/* Queue status */}
       <div className="text-gray-600 text-xs mb-3">
-        🔄 {uniqueInLive} kesken · 📚 {unseenCount} uutta
+        🔄 {uniqueInLive} kesken{!isCram && <> · 📚 {newLeftCount} uutta tänään jäljellä</>}
       </div>
 
       {/* Progress bar */}
@@ -2117,7 +2292,7 @@ function ImportView({ cards, setCards, decks }) {
 
 // ── Decks ─────────────────────────────────────────────────────────────────────
 
-function DecksView({ cards, decks, setDecks }) {
+function DecksView({ cards, setCards, decks, setDecks }) {
   const [newName, setNewName] = useState('');
   const [newLang, setNewLang] = useState('en');
   const [editId,  setEditId]  = useState(null);
@@ -2130,21 +2305,21 @@ function DecksView({ cards, decks, setDecks }) {
     const colors = ['#F59E0B','#3B82F6','#10B981','#8B5CF6','#EF4444','#EC4899','#14B8A6'];
     const color = colors[decks.length % colors.length];
     // A non-English deck starts outside the smart mix, like Spanish does.
-    const updated = [...decks, { id, name, color, lang: newLang, smart: newLang === 'en' }];
-    setDecks(updated); saveDecks(updated);
+    const updated = [...decks, { id, name, color, lang: newLang, smart: newLang === 'en', updatedAt: Date.now() }];
+    setDecks(updated);
     setNewName(''); setNewLang('en');
   }
 
   function patchDeck(id, patch) {
-    const updated = decks.map(d => d.id === id ? { ...d, ...patch } : d);
-    setDecks(updated); saveDecks(updated);
+    const updated = decks.map(d => d.id === id ? { ...d, ...patch, updatedAt: Date.now(), adopted: false } : d);
+    setDecks(updated);
   }
 
   function renameDeck(id) {
     const name = editName.trim();
     if (!name) return;
-    const updated = decks.map(d => d.id===id ? {...d, name} : d);
-    setDecks(updated); saveDecks(updated);
+    const updated = decks.map(d => d.id===id ? {...d, name, updatedAt: Date.now(), adopted: false} : d);
+    setDecks(updated);
     setEditId(null); setEditName('');
   }
 
@@ -2153,11 +2328,21 @@ function DecksView({ cards, decks, setDecks }) {
     if (!deck) return;
     const cardCount = cards.filter(c=>c.deck===id).length;
     const msg = cardCount > 0
-      ? `Haluatko varmasti poistaa pakan "${deck.name}" ja kaikki sen ${cardCount} korttia?`
+      ? `Haluatko varmasti poistaa pakan "${deck.name}" ja kaikki sen ${cardCount} korttia? Niiden edistyminen poistuu pysyvästi. Jos haluat vain pois kertauksista, arkistoi pakka.`
       : `Haluatko varmasti poistaa pakan "${deck.name}"?`;
     if (!confirm(msg)) return;
+    // The cards go too. Left behind, they would lose their deck and drift into
+    // smart review, which ignores decks it doesn't know.
+    const doomed = cards.filter(c => c.deck === id);
+    if (doomed.length > 0) {
+      const remaining = cards.filter(c => c.deck !== id);
+      setCards(remaining); saveCards(remaining);
+      doomed.forEach(c => dbDeleteCard(c.id));
+    }
+    // A tombstone, so the deck isn't restored from another device's list
+    saveDeckTombs({ ...loadDeckTombs(), [id]: Date.now() });
     const updated = decks.filter(d=>d.id!==id);
-    setDecks(updated); saveDecks(updated);
+    setDecks(updated);
   }
 
   return (
@@ -2167,10 +2352,10 @@ function DecksView({ cards, decks, setDecks }) {
         {decks.map(deck => {
           const deckCards = cards.filter(c=>c.deck===deck.id);
           const mastered  = deckCards.filter(c=>c.repetitions>=3).length;
-          const due       = deckCards.filter(isDue).length;
+          const due       = deckCards.filter(isDueReview).length;
           const isDefault = deck.id==='yleinen';
           return (
-            <div key={deck.id} className="bg-gray-800 rounded-xl p-4 border border-gray-700">
+            <div key={deck.id} className={`bg-gray-800 rounded-xl p-4 border border-gray-700 ${deck.archived ? 'opacity-60' : ''}`}>
               {editId===deck.id ? (
                 <div className="flex gap-2">
                   <input value={editName} onChange={e=>setEditName(e.target.value)}
@@ -2186,7 +2371,9 @@ function DecksView({ cards, decks, setDecks }) {
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="text-white font-medium">{deck.name}</span>
-                      {due>0 && <span className="text-xs bg-amber-500/20 text-amber-400 px-1.5 py-0.5 rounded-full">{due} erääntynyt</span>}
+                      {deck.archived
+                        ? <span className="text-xs bg-gray-700 text-gray-400 px-1.5 py-0.5 rounded-full">📦 Arkistoitu</span>
+                        : due>0 && <span className="text-xs bg-amber-500/20 text-amber-400 px-1.5 py-0.5 rounded-full">{due} erääntynyt</span>}
                     </div>
                     <div className="text-gray-500 text-xs mt-0.5">{deckCards.length} korttia · {mastered} hallittu</div>
                     <div className="flex flex-wrap items-center gap-2 mt-2">
@@ -2195,7 +2382,7 @@ function DecksView({ cards, decks, setDecks }) {
                         title="Kieli: ääntäminen, tekstit ja aksenttinäppäimet">
                         {Object.entries(LANGS).map(([k, v]) => <option key={k} value={k}>{v.code} · {v.name}</option>)}
                       </select>
-                      <button onClick={() => patchDeck(deck.id, { smart: deck.smart === false })}
+                      {!deck.archived && <button onClick={() => patchDeck(deck.id, { smart: deck.smart === false })}
                         className={`text-xs rounded px-2 py-1 border transition-colors ${
                           deck.smart === false
                             ? 'bg-gray-800 border-gray-600 text-gray-500 hover:text-gray-300'
@@ -2203,7 +2390,14 @@ function DecksView({ cards, decks, setDecks }) {
                         }`}
                         title="Otetaanko pakka mukaan älykkääseen kertaukseen">
                         {deck.smart === false ? 'Ei älykkäässä kertauksessa' : '🔀 Älykkäässä kertauksessa'}
-                      </button>
+                      </button>}
+                      {!isDefault && (
+                        <button onClick={() => patchDeck(deck.id, { archived: !deck.archived })}
+                          className="text-xs rounded px-2 py-1 border bg-gray-800 border-gray-600 text-gray-400 hover:text-gray-200 transition-colors"
+                          title={deck.archived ? 'Palauta pakka kertauksiin' : 'Pois kaikista kertauksista — kortit ja edistyminen säilyvät'}>
+                          {deck.archived ? '↩ Palauta kertauksiin' : '📦 Arkistoi'}
+                        </button>
+                      )}
                     </div>
                   </div>
                   <button onClick={()=>{setEditId(deck.id);setEditName(deck.name);}}
@@ -2351,7 +2545,7 @@ function Heatmap({ history }) {
   for (let i = 29; i >= 0; i--) {
     const d = new Date(today);
     d.setDate(d.getDate() - i);
-    const key  = d.toISOString().slice(0, 10);
+    const key  = dayKey(d);
     const data = history[key] || { reviewed: 0, correct: 0 };
     days.push({ key, day: d.getDate(), month: d.getMonth() + 1, ...data });
   }
@@ -2387,18 +2581,19 @@ function StatsView({ cards, decks }) {
   const [retention, setRetention] = useState(null);
 
   useEffect(() => {
-    dbLoadHistory().then(h => { if (h) { setHistory(h); localStorage.setItem(HISTORY_KEY, JSON.stringify(h)); } });
-    dbLoadRetention().then(setRetention);
+    dbLoadReviewStats().then(st => {
+      if (!st) return;
+      setHistory(st.history); saveHistory(st.history); setRetention(st.retention);
+    });
   }, []);
 
   const total    = cards.length;
   const mastered = cards.filter(c => c.repetitions >= 3).length;
   const learning = cards.filter(c => c.repetitions > 0 && c.repetitions < 3).length;
   const newCards = cards.filter(c => c.repetitions === 0).length;
-  const due      = cards.filter(isDue).length;
+  const due      = cards.filter(isDueReview).length;
   const avgEF    = total > 0 ? (cards.reduce((s, c) => s + c.easeFactor, 0) / total).toFixed(2) : '–';
-  const streakData = loadStreak();
-  const streak   = streakData.current;
+  const streak   = getStreak(history);
   const todayKey = dateStr(0);
   const today    = history[todayKey] || { reviewed: 0, correct: 0 };
   const todayPct = today.reviewed > 0 ? Math.round(today.correct / today.reviewed * 100) + '%' : '–';
@@ -2495,7 +2690,7 @@ function StatsView({ cards, decks }) {
       )}
       <div className="grid grid-cols-2 gap-4 mb-4">
         <StatCard label="Kortteja yhteensä" value={total} />
-        <StatCard label="Erääntynyt tänään" value={due} accent />
+        <StatCard label="Kerrattavana nyt"  value={due} accent />
         <StatCard label="Uusi"              value={newCards} />
         <StatCard label="Oppiminen"         value={learning} />
         <StatCard label="Hallittu"          value={mastered} />
@@ -2503,8 +2698,9 @@ function StatsView({ cards, decks }) {
           <div className="text-3xl font-bold text-white">{avgEF}</div>
           <div className="text-gray-400 text-sm mt-1">Keskim. helppouskerroin</div>
         </div>
-        <StatCard label="Kaikki aikojen" value={allTimeReviewed} />
-        <StatCard label="Pisin putki" value={streakData.longest} />
+        <StatCard label="Kertauksia yhteensä" value={allTimeReviewed}
+          hint={Object.keys(history).length ? `lokista, ${Object.keys(history).sort()[0].split('-').reverse().slice(0,2).join('.')}. alkaen` : null} />
+        <StatCard label="Pisin putki" value={longestStreak(history)} />
       </div>
       <div className="grid grid-cols-3 gap-4 mb-4">
         <div className="bg-gray-800 rounded-xl p-5">
@@ -2546,7 +2742,7 @@ function StatsView({ cards, decks }) {
             const dc=cards.filter(c=>c.deck===deck.id);
             if(dc.length===0) return null;
             const mastered=dc.filter(c=>c.repetitions>=3).length;
-            const due=dc.filter(isDue).length;
+            const due=dc.filter(isDueReview).length;
             const pct=dc.length>0?Math.round(mastered/dc.length*100):0;
             return (
               <div key={deck.id}>
@@ -2576,7 +2772,7 @@ function StatsView({ cards, decks }) {
           {ACHIEVEMENTS_DEF.map(a => {
             const achievements = loadAchievements();
             const unlockedTiers = achievements[a.id] || 0;
-            const values = computeAchieveValues(cards, history, streakData, 0);
+            const values = computeAchieveValues(cards, history, 0);
             const val = values[a.id] || 0;
             return (
               <div key={a.id} className="bg-gray-900 rounded-xl p-3">
@@ -2898,33 +3094,74 @@ function App() {
       if (!session) { setSyncError('Ei istuntoa — kirjaudu uudelleen sisään'); return; }
       _session = session;
 
-      const { cards: dbCards, errorMsg } = await dbLoadCards();
+      // Decks first, so cards from a deck made on another device find it
+      const meta = await loadAccountMeta();
+      const mergedDecks = await syncDecks(loadDecks(), meta);
+      if (mergedDecks) { setDecks(mergedDecks); saveDecks(mergedDecks); }
+
+      // Send what failed earlier before loading, or the load would overwrite it
+      const local = loadCards() || [];
+      const pending = await flushOutbox(local);
+
+      const [{ cards: dbCards, errorMsg }, stats] = await Promise.all([dbLoadCards(), dbLoadReviewStats()]);
+      if (stats) saveHistory(stats.history);   // day totals and streak, before the re-render below
       if (dbCards === null) {
         // Network error — fall back to localStorage
-        const local = loadCards();
-        const fallback = local || PRELOADED.map(p => newCard(p.front, p.back, p.example, p.deck||'yleinen'));
+        const fallback = local.length ? local : PRELOADED.map(p => newCard(p.front, p.back, p.example, p.deck||'yleinen'));
         setCards(fallback); saveCards(fallback);
-        setSyncError('DB-virhe: ' + errorMsg);
+        const waiting = pending.cards.length + pending.deletes.length + pending.logs.length;
+        setSyncError(`Ei yhteyttä pilveen (${errorMsg}) — käytetään tämän laitteen kortteja`
+          + (waiting > 0 ? `, ${waiting} muutosta odottaa lähetystä` : ''));
         return;
       }
       if (dbCards.length === 0) {
         // First login — migrate any existing localStorage cards (including deck/stage/example)
-        const local = loadCards();
-        const toUpload = (local && local.length > 0)
+        const toUpload = local.length > 0
           ? local
           : PRELOADED.map(p => newCard(p.front, p.back, p.example, p.deck||'yleinen'));
         await Promise.all(toUpload.map(c => dbSaveCard(c)));
         setCards(toUpload); saveCards(toUpload);
       } else {
-        // DB is the source of truth — deck, stage, example all come from DB now
-        setCards(dbCards); saveCards(dbCards);
+        // The cloud is the source of truth, except for changes still waiting to
+        // be sent: those keep the local version.
+        const localById = new Map(local.map(c => [String(c.id), c]));
+        const keepLocal = new Set(pending.cards.filter(id => localById.has(id)));
+        const deleted   = new Set(pending.deletes);
+        const inDb      = new Set(dbCards.map(c => String(c.id)));
+        let merged = dbCards
+          .filter(c => !deleted.has(String(c.id)))
+          .map(c => keepLocal.has(String(c.id)) ? localById.get(String(c.id)) : c);
+        for (const id of keepLocal) if (!inDb.has(id)) merged.push(localById.get(id));
+        merged = await capIntervalsOnce(merged, meta);
+        setCards(merged); saveCards(merged);
       }
+      const waiting = pending.cards.length + pending.deletes.length + pending.logs.length;
+      if (waiting > 0) setSyncError(`${waiting} muutosta odottaa lähetystä — ne lähetetään, kun yhteys toimii`);
     } catch(e) {
       setSyncError('Virhe: ' + e.message);
     } finally {
       setSyncing(false);
     }
   }
+
+  // Deck edits are saved here at once and merged into the account in the
+  // background. The result is merged with whatever is local by then, so a
+  // quicker second edit isn't overwritten by the first one's reply.
+  function changeDecks(updated) {
+    setDecks(updated); saveDecks(updated);
+    syncDecks(updated).then(m => {
+      if (!m) return;
+      const next = mergeDecks(m, loadDecks(), loadDeckTombs());
+      setDecks(next); saveDecks(next);
+    });
+  }
+
+  // Back online: send what waited, without a full reload
+  useEffect(() => {
+    const onOnline = () => flushOutbox(loadCards() || []);
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, []);
 
   function handleStudyDeck(deckId) {
     clearSavedSession(); setSavedSession(null);
@@ -2959,7 +3196,16 @@ function App() {
     setView('home');
   }
 
-  const dueCount = cards.filter(isDue).length;
+  useEffect(() => {
+    const next = adoptOrphanDecks(decks, cards);
+    if (next !== decks) { setDecks(next); saveDecks(next); }
+  }, [cards]);
+
+  // Archived decks are left out of every count and review on the home and
+  // stats screens; Kortit still lists all cards.
+  const archived    = archivedDeckIds(decks);
+  const activeCards = cards.filter(c => !archived.has(c.deck || 'yleinen'));
+  const dueCount    = dailyPlan(activeCards, loadHistory()).remaining;
 
   if (authState === 'loading') return (
     <div className="min-h-screen bg-gray-900 flex items-center justify-center">
@@ -2989,13 +3235,13 @@ function App() {
         </div>
       )}
       <main>
-        {view === 'home'    && <HomeView cards={cards} setView={setView} direction={direction} setDirection={setDirection} decks={decks} onStudyDeck={handleStudyDeck} onCramDeck={handleCramDeck} onSmartStudy={handleSmartStudy} savedSession={savedSession} onResume={handleResume} onDismissSession={handleDismissSession} />}
+        {view === 'home'    && <HomeView cards={activeCards} setView={setView} direction={direction} setDirection={setDirection} decks={decks} onStudyDeck={handleStudyDeck} onCramDeck={handleCramDeck} onSmartStudy={handleSmartStudy} savedSession={savedSession} onResume={handleResume} onDismissSession={handleDismissSession} />}
         {view === 'study'   && <StudyView key={`${studyMode}:${studyDeck}:${cramRun}`} cards={cards} setCards={setCards} direction={direction} setDirection={setDirection} onDone={handleStudyDone} onCram={handleCramDeck} studyDeck={studyDeck} studyMode={studyMode} decks={decks} savedSession={savedSession} />}
         {view === 'add'     && <AddCardView cards={cards} setCards={setCards} editCard={editCard} setEditCard={setEditCard} decks={decks} />}
         {view === 'import'  && <ImportView cards={cards} setCards={setCards} decks={decks} />}
         {view === 'manage'  && <ManageView cards={cards} setCards={setCards} setEditCard={setEditCard} setView={setView} decks={decks} />}
-        {view === 'decks'   && <DecksView cards={cards} decks={decks} setDecks={setDecks} />}
-        {view === 'stats'   && <StatsView cards={cards} decks={decks} />}
+        {view === 'decks'   && <DecksView cards={cards} setCards={setCards} decks={decks} setDecks={changeDecks} />}
+        {view === 'stats'   && <StatsView cards={activeCards} decks={decks} />}
         {view === 'grammar' && <GrammarView />}
       </main>
     </div>
