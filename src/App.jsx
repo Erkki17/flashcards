@@ -273,7 +273,7 @@ export function App() {
         {view === 'manage'  && <ManageView cards={cards} setCards={setCards} setEditCard={setEditCard} setView={setView} decks={decks} />}
         {view === 'decks'   && <DecksView cards={cards} setCards={setCards} decks={decks} setDecks={changeDecks} />}
         {view === 'stats'   && <StatsView cards={activeCards} decks={decks} />}
-        {view === 'grammar' && <GrammarView />}
+        {view === 'grammar' && <GrammarView cards={cards} setCards={setCards} decks={decks} setDecks={changeDecks} onStudyDeck={handleStudyDeck} />}
       </main>
     </div>
   );

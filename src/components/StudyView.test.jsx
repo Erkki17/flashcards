@@ -102,3 +102,35 @@ describe('StudyView rating', () => {
     expect(logged()).toHaveLength(1);
   });
 });
+
+describe('grammar cards', () => {
+  const gram = (front, back, o = {}) => due('x', { front, back, example: '3. persoona → -s', deck: 'kielioppi-kongruenssi', ...o });
+
+  it('a choice card is answered by picking, shows the explanation, and is scheduled without a stage change', () => {
+    const c = gram('She ___ to work. [go | goes]', 'goes', { repetitions: 5 });
+    render(<Harness initial={[c]} />);
+    expect(screen.getByText('🧩 Kielioppi')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /goes/ }));
+    expect(screen.getByText('✓ Oikein!')).toBeTruthy();
+    expect(screen.getByText(/3\. persoona/)).toBeTruthy();
+    key('ArrowRight');
+    expect(logged()).toHaveLength(1);
+    expect(logged()[0].direction).toBe('grammar');
+    const after = latest[0];
+    expect(after.stage || 1).toBe(1);               // 6 reps would promote a word, not a grammar card
+    expect(after.nextReview).toBeGreaterThan(Date.now());
+  });
+
+  it('typed blanks are graded exactly; a wrong form shows the right one', () => {
+    const c = gram('go — past simple ___, past participle ___', 'went | gone', { example: null });
+    render(<Harness initial={[c]} />);
+    fireEvent.change(screen.getByLabelText('Aukko 1'), { target: { value: 'went' } });
+    fireEvent.change(screen.getByLabelText('Aukko 2'), { target: { value: 'goed' } });
+    fireEvent.click(screen.getByText('Tarkista'));
+    expect(screen.getByText('✗ Väärin')).toBeTruthy();
+    expect(screen.getByText('goed')).toBeTruthy();
+    expect(screen.getByText('gone')).toBeTruthy();
+    key('ArrowLeft');                                // a miss is rated without the word retype step
+    expect(logged()[0].rating).toBe(1);
+  });
+});

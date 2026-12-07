@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { GRAMMAR_DRILLS } from '../data/grammar.js';
-import { shuffle } from '../lib/srs.js';
+import { GRAMMAR_TOPICS, topicCards, topicDeck } from '../lib/grammar.js';
+import { isDueReview, isNew, shuffle } from '../lib/srs.js';
+import { saveCards } from '../lib/storage.js';
+import { dbSaveCard } from '../lib/sync.js';
 
 // ── Grammar ───────────────────────────────────────────────────────────────────
 
@@ -198,17 +201,75 @@ export function DrillSession({ drillType, onRestart }) {
   );
 }
 
-export function GrammarView() {
+// A topic taken into review becomes a deck of grammar cards, scheduled with the
+// words. Taking it again adds only exercises that are missing, so progress on
+// the ones already there is never reset.
+function ReviewTopics({ cards, setCards, decks, setDecks, onStudyDeck }) {
+  const [added, setAdded] = useState(null);
+  function take(topic) {
+    const have = new Set(cards.map(c => c.id));
+    const fresh = topicCards(topic).filter(c => !have.has(c.id));
+    if (!decks.some(d => d.id === topic.deck)) setDecks([...decks, { ...topicDeck(topic), updatedAt: Date.now() }]);
+    if (fresh.length) {
+      const next = [...cards, ...fresh];
+      setCards(next); saveCards(next);
+      fresh.forEach(dbSaveCard);
+    }
+    setAdded({ id: topic.id, n: fresh.length });
+  }
+  return (
+    <div className="mb-10">
+      <h3 className="text-sm font-semibold text-gray-300 mb-1">🗓️ Kertauksessa</h3>
+      <p className="text-gray-500 text-xs mb-3">
+        Kertaukseen otetut tehtävät tulevat päivittäiseen kertaukseen sanojen joukossa ja palaavat sitä harvemmin, mitä paremmin ne osaat.
+      </p>
+      <div className="space-y-2">
+        {GRAMMAR_TOPICS.map(t => {
+          const inDeck = cards.filter(c => c.deck === t.deck);
+          const total = topicCards(t).length;
+          const due = inDeck.filter(isDueReview).length, fresh = inDeck.filter(isNew).length;
+          const taken = inDeck.length > 0;
+          return (
+            <div key={t.id} className="flex items-center gap-3 bg-gray-800 border border-gray-700 rounded-xl px-4 py-3">
+              <div className="flex-1 min-w-0">
+                <div className="text-white text-sm font-medium truncate">{t.name}</div>
+                <div className="text-gray-500 text-xs">
+                  {taken
+                    ? <>{inDeck.length}/{total} kertauksessa · {due} erääntynyt · {fresh} uutta</>
+                    : t.desc}
+                  {added?.id === t.id && <span className="text-green-400 ml-2">✓ {added.n ? `${added.n} lisätty` : 'kaikki jo mukana'}</span>}
+                </div>
+              </div>
+              {taken && due + fresh > 0 && (
+                <button onClick={() => onStudyDeck(t.deck)}
+                  className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-gray-900 text-xs font-bold rounded-lg transition-colors whitespace-nowrap">
+                  Kertaa
+                </button>
+              )}
+              {inDeck.length < total && (
+                <button onClick={() => take(t)}
+                  className="px-3 py-1.5 bg-gray-700 hover:bg-gray-600 text-white text-xs font-medium rounded-lg transition-colors whitespace-nowrap">
+                  {taken ? '➕ Lisää puuttuvat' : '➕ Ota kertaukseen'}
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export function GrammarView({ cards, setCards, decks, setDecks, onStudyDeck }) {
   const [drillType,   setDrillType]   = useState('verbs');
   const [sessionKey,  setSessionKey]  = useState(0);
-  const TABS = [
-    { id: 'verbs',        label: 'Epäsäännölliset verbit', desc: 'Past simple & participle' },
-    { id: 'prepositions', label: 'Prepositiot',             desc: 'Täydennä prepositio' },
-    { id: 'agreement',    label: 'Kongruenssi',             desc: 'Valitse verbin muoto' },
-  ];
+  const TABS = GRAMMAR_TOPICS.map(t => ({ id: t.id, label: t.name.replace('🧩 ', ''), desc: t.desc }));
   return (
     <div className="max-w-3xl mx-auto px-4 py-8">
       <h2 className="text-xl font-bold text-amber-400 mb-6">Kielioppi</h2>
+      <ReviewTopics cards={cards} setCards={setCards} decks={decks} setDecks={setDecks} onStudyDeck={onStudyDeck} />
+      <h3 className="text-sm font-semibold text-gray-300 mb-1">🎯 Harjoittele nyt</h3>
+      <p className="text-gray-500 text-xs mb-3">Vapaa harjoitus — ei vaikuta kertausaikatauluun.</p>
       <div className="grid grid-cols-3 gap-2 mb-8">
         {TABS.map(t => (
           <button key={t.id} onClick={() => { setDrillType(t.id); setSessionKey(k => k + 1); }}

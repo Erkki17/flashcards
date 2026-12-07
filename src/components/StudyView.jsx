@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { DirectionToggle } from './DirectionToggle.jsx';
+import { GrammarExercise } from './GrammarExercise.jsx';
 import { SessionSummaryView } from './SessionSummaryView.jsx';
 import { gradeAnswer, makeCloze, parseBack } from '../lib/answers.js';
 import { LANGS, archivedDeckIds, deckLang } from '../lib/decks.js';
@@ -8,6 +9,7 @@ import { speak } from '../lib/speech.js';
 import { FSRS_RATING, NEW_FIRST_BATCH, NEW_PER_DAY, STAGE2_AT, STAGE3_AT, dailyPlan, getCardDirection, isDueReview, isNew, priorityFirst, shuffle, sm2, smartSort } from '../lib/srs.js';
 import { clearSavedSession, loadAutoSpeak, saveAutoSpeak, saveCards, saveSavedSession } from '../lib/storage.js';
 import { dbDeleteReviewLog, dbLogReview, dbSaveCard } from '../lib/sync.js';
+import { grammarSpeech, isGrammarCard } from '../lib/grammar.js';
 
 // ── Study ─────────────────────────────────────────────────────────────────────
 
@@ -139,13 +141,15 @@ export function StudyView({ cards, setCards, direction, setDirection, onDone, on
 
   // ── Derived values ───────────────────────────────────────────────────────────
   const card         = liveQueue[0];
-  const effectiveDir = card ? getCardDirection(card, direction) : 'en-fi';
+  const isGrammar    = isGrammarCard(card);
+  const effectiveDir = !card ? 'en-fi' : isGrammar ? 'grammar' : getCardDirection(card, direction);
   const isFiEn       = effectiveDir === 'fi-en';
   const isCloze      = effectiveDir === 'cloze';
   const isListen     = effectiveDir === 'listen';
   const lang         = card ? deckLang(decks, card.deck) : 'en';
   const L            = LANGS[lang];
   const isTyping     = isFiEn || isCloze || isListen;  // these share the typing UI
+  const isAnswerFirst = isTyping || isGrammar;          // no flipping: answer, then rate
   const uniqueInLive = new Set(liveQueue.map(c => c.id)).size;
   const totalUnique  = doneIds.size + uniqueInLive;
   const progressPct  = totalUnique > 0 ? Math.round(doneIds.size / totalUnique * 100) : 0;
@@ -238,7 +242,7 @@ export function StudyView({ cards, setCards, direction, setDirection, onDone, on
       if (showQuit) return;
       const tag = document.activeElement?.tagName;
       const inInput = tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA';
-      if (!isTyping && !inInput) {
+      if (!isAnswerFirst && !inInput) {
         if (e.key === 'ArrowUp') {
           e.preventDefault(); setPhase(p => p === 'question' ? 'answered' : 'question'); return;
         }
@@ -257,7 +261,7 @@ export function StudyView({ cards, setCards, direction, setDirection, onDone, on
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isTyping, isListen, phase, showQuit]);
+  }, [isAnswerFirst, isListen, phase, showQuit]);
 
   // ── Session complete (all cards rated Oikein) ────────────────────────────────
   if (liveQueue.length === 0) {
@@ -365,7 +369,9 @@ export function StudyView({ cards, setCards, direction, setDirection, onDone, on
     if (!isCram && first) {
       let updated = sm2(cur, quality);
       updated = { ...updated, stage };
-      if (stage === 1 && updated.repetitions >= STAGE2_AT) {
+      // Grammar cards have one task only; stages are for words
+      if (isGrammar) { /* stays as is */ }
+      else if (stage === 1 && updated.repetitions >= STAGE2_AT) {
         updated = { ...updated, stage: 2 };
         setGraduated('🎉 Sana siirtyy tuottovaiheeseen!');
         setTimeout(() => setGraduated(null), 4000);
@@ -439,7 +445,7 @@ export function StudyView({ cards, setCards, direction, setDirection, onDone, on
   // Arrow keys rate like the buttons: in typing modes a miss goes through the
   // retype step first. They used to call rate() directly and skip it.
   rateRef.current = isTyping ? handleFiEnRate : rate;
-  replayRef.current = () => speak(shortAnswerDisplay, lang);
+  replayRef.current = () => speak(isGrammar ? grammarSpeech(card) : shortAnswerDisplay, lang);
 
   // Called when Vaikea or Uudestaan is pressed in FI→EN mode — triggers retype first
   function handleFiEnRate(quality) {
@@ -561,12 +567,14 @@ export function StudyView({ cards, setCards, direction, setDirection, onDone, on
           )}
           <span className="text-gray-700">|</span>
           <span className="text-gray-400 text-xs">✓ {doneIds.size} / {totalUnique}</span>
-          <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${
+          {isGrammar
+            ? <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-pink-500/20 text-pink-300">🧩 Kielioppi</span>
+            : <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${
             cardStage >= 3 ? 'bg-emerald-500/20 text-emerald-300'
             : cardStage === 2 ? 'bg-purple-500/20 text-purple-300' : 'bg-blue-500/20 text-blue-300'
           }`}>
             {cardStage >= 3 ? '📝 Käyttö' : cardStage === 2 ? '✍️ Tuotto' : '🔍 Tunnistus'}
-          </span>
+          </span>}
           {decks && card && (() => {
             const d = decks.find(dk => dk.id === (card.deck || 'yleinen'));
             return d ? (
@@ -600,7 +608,10 @@ export function StudyView({ cards, setCards, direction, setDirection, onDone, on
           style={{ width: `${progressPct}%` }} />
       </div>
 
-      {isTyping ? (
+      {isGrammar ? (
+        <GrammarExercise card={card} phase={phase} lang={lang} cram={isCram}
+          onAnswered={ok => { setCorrect(ok); setPhase('answered'); }} onRate={rate} />
+      ) : isTyping ? (
         <>
           <div className="bg-gray-800 rounded-2xl p-8 mb-6 border border-gray-700 min-h-[150px] flex flex-col items-center justify-center gap-3">
             {isListen ? (

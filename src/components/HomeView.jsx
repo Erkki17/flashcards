@@ -3,6 +3,7 @@ import { DirectionToggle } from './DirectionToggle.jsx';
 import { StatCard } from './StatCard.jsx';
 import { STREAK_MILESTONES, getStreak, getXpProgress, loadHistory, loadXP } from '../lib/progress.js';
 import { dailyPlan, isDueReview, isNew } from '../lib/srs.js';
+import { isGrammarCard } from '../lib/grammar.js';
 
 // ── Home ──────────────────────────────────────────────────────────────────────
 
@@ -11,9 +12,11 @@ export function HomeView({ cards, setView, direction, setDirection, decks, onStu
   const plan    = dailyPlan(cards, history);
   const streak  = getStreak(history);
   const total  = cards.length;
-  const stage1 = cards.filter(c => (c.stage || 1) === 1).length;
-  const stage2 = cards.filter(c => c.stage === 2).length;
-  const stage3 = cards.filter(c => (c.stage || 1) >= 3).length;
+  // Stages are for words; grammar cards don't move through them
+  const words  = cards.filter(c => !isGrammarCard(c));
+  const stage1 = words.filter(c => (c.stage || 1) === 1).length;
+  const stage2 = words.filter(c => c.stage === 2).length;
+  const stage3 = words.filter(c => (c.stage || 1) >= 3).length;
   const [showDecks, setShowDecks] = React.useState(false);
   return (
     <div className="max-w-3xl mx-auto px-4 py-10">
