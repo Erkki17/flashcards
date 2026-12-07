@@ -16,6 +16,7 @@ import { loadHistory, saveHistory } from './lib/progress.js';
 import { dailyPlan, newCard } from './lib/srs.js';
 import { clearSavedSession, loadCards, loadDirection, loadSavedSession, saveCards } from './lib/storage.js';
 import { _session, sb, setSession } from './lib/supabase.js';
+import { sharedTextFromUrl } from './lib/mining.js';
 import { capIntervalsOnce, dbLoadCards, dbLoadReviewStats, dbSaveCard, flushOutbox, loadAccountMeta, mergeCloudCards, syncDecks } from './lib/sync.js';
 
 // ── App ───────────────────────────────────────────────────────────────────────
@@ -33,7 +34,7 @@ export function App() {
   const [cards,      setCards]      = useState([]);
   const [syncing,    setSyncing]    = useState(false);
   const [syncError,  setSyncError]  = useState(null);
-  const [view,       setView]       = useState('home');
+  const [view,       setView]       = useState(() => sharedTextFromUrl(window.location.href) ? 'add' : 'home');
   const [editCard,   setEditCard]   = useState(null);
   const [direction,  setDirection]  = useState(loadDirection);
   const [decks,      setDecks]      = useState(() => {
@@ -45,6 +46,12 @@ export function App() {
   const [studyMode,     setStudyMode]     = useState('deck'); // 'deck' | 'smart' | 'cram'
   const [cramRun,       setCramRun]       = useState(0);      // new key = fresh queue on restart
   const [savedSession,  setSavedSession]  = useState(loadSavedSession);
+  // Text shared from another app (Android share sheet) opens the sentence miner
+  const [sharedText,    setSharedText]    = useState(() => {
+    const text = sharedTextFromUrl(window.location.href);
+    if (text) history.replaceState(null, '', window.location.pathname);
+    return text;
+  });
   const syncingRef  = useRef(false);   // one sync at a time
   const lastSyncRef = useRef(0);
   const viewRef     = useRef(view);
@@ -217,6 +224,9 @@ export function App() {
     setView('home');
   }
 
+  // A shared sentence is offered once; leaving the screen drops it
+  useEffect(() => { if (view !== 'add' && sharedText) setSharedText(null); }, [view]);
+
   useEffect(() => {
     const next = adoptOrphanDecks(decks, cards);
     if (next !== decks) { setDecks(next); saveDecks(next); }
@@ -258,7 +268,7 @@ export function App() {
       <main>
         {view === 'home'    && <HomeView cards={activeCards} setView={setView} direction={direction} setDirection={setDirection} decks={decks} onStudyDeck={handleStudyDeck} onCramDeck={handleCramDeck} onSmartStudy={handleSmartStudy} savedSession={savedSession} onResume={handleResume} onDismissSession={handleDismissSession} />}
         {view === 'study'   && <StudyView key={`${studyMode}:${studyDeck}:${cramRun}`} cards={cards} setCards={setCards} direction={direction} setDirection={setDirection} onDone={handleStudyDone} onCram={handleCramDeck} studyDeck={studyDeck} studyMode={studyMode} decks={decks} savedSession={savedSession} />}
-        {view === 'add'     && <AddCardView cards={cards} setCards={setCards} editCard={editCard} setEditCard={setEditCard} decks={decks} />}
+        {view === 'add'     && <AddCardView cards={cards} setCards={setCards} editCard={editCard} setEditCard={setEditCard} decks={decks} sharedText={sharedText} />}
         {view === 'import'  && <ImportView cards={cards} setCards={setCards} decks={decks} />}
         {view === 'manage'  && <ManageView cards={cards} setCards={setCards} setEditCard={setEditCard} setView={setView} decks={decks} />}
         {view === 'decks'   && <DecksView cards={cards} setCards={setCards} decks={decks} setDecks={changeDecks} />}

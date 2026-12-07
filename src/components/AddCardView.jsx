@@ -3,10 +3,16 @@ import { LANGS, deckLang, loadLastDeck, saveLastDeck } from '../lib/decks.js';
 import { newCard } from '../lib/srs.js';
 import { saveCards } from '../lib/storage.js';
 import { dbSaveCard } from '../lib/sync.js';
+import { SentenceMiner } from './SentenceMiner.jsx';
+
+const MODE_KEY = 'flashcards_add_mode';
 
 // ── Add / Edit ────────────────────────────────────────────────────────────────
 
-export function AddCardView({ cards, setCards, editCard, setEditCard, decks }) {
+export function AddCardView({ cards, setCards, editCard, setEditCard, decks, sharedText = null }) {
+  // 'word' = the plain form, 'sentence' = mine a word from a sentence
+  const [mode, setModeState] = useState(() => sharedText ? 'sentence' : localStorage.getItem(MODE_KEY) || 'word');
+  const setMode = m => { setModeState(m); localStorage.setItem(MODE_KEY, m); };
   const [front,   setFront]   = useState(editCard ? editCard.front   : '');
   const [back,    setBack]    = useState(editCard ? editCard.back    : '');
   const [example, setExample] = useState(editCard?.example || '');
@@ -38,7 +44,19 @@ export function AddCardView({ cards, setCards, editCard, setEditCard, decks }) {
       <h2 className="text-xl font-bold text-amber-400 mb-6">
         {editCard ? 'Muokkaa korttia' : 'Lisää kortti'}
       </h2>
-      <form onSubmit={handleSubmit} className="space-y-4">
+      {!editCard && (
+        <div className="flex gap-1 bg-gray-800 rounded-xl p-1 mb-6 w-fit">
+          {[['word', '✍️ Sana'], ['sentence', '📖 Lauseesta']].map(([m, label]) => (
+            <button key={m} type="button" onClick={() => setMode(m)}
+              className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${mode === m ? 'bg-amber-500 text-gray-900' : 'text-gray-300 hover:text-white'}`}>
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+      {!editCard && mode === 'sentence'
+        ? <SentenceMiner cards={cards} setCards={setCards} decks={decks} initialSentence={sharedText || ''} />
+        : <form onSubmit={handleSubmit} className="space-y-4">
         <div>
           <label className="block text-gray-400 text-sm mb-1">Etupuoli <span className="text-gray-600">— {LANGS[deckLang(decks, deck)].name}</span></label>
           <input value={front} onChange={e => setFront(e.target.value)}
@@ -77,7 +95,7 @@ export function AddCardView({ cards, setCards, editCard, setEditCard, decks }) {
           )}
         </div>
         {saved && <div className="text-green-400 text-sm text-center">Kortti tallennettu!</div>}
-      </form>
+      </form>}
     </div>
   );
 }

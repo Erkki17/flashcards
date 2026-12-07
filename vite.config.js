@@ -21,6 +21,13 @@ export default defineConfig({
         theme_color: '#111827',
         background_color: '#111827',
         display: 'standalone',
+        // Android: the installed app appears in the share sheet, and shared
+        // text opens the sentence miner (App reads ?text=)
+        share_target: {
+          action: '/flashcards/',
+          method: 'GET',
+          params: { title: 'title', text: 'text', url: 'url' },
+        },
         icons: [
           { src: 'pwa-64x64.png',   sizes: '64x64',   type: 'image/png' },
           { src: 'pwa-192x192.png', sizes: '192x192', type: 'image/png' },
